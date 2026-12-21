@@ -1,0 +1,11 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace
+      - run: cargo run -p sparcle-audit-verify -- verify testdata/golden_main_bundle.json --pubkey-file testdata/golden_main_bundle.pubkey --json
+      - run: python3 python/verify_proof.py testdata/golden_main_bundle.json --pubkey-file testdata/golden_main_bundle.pubkey
