@@ -257,6 +257,12 @@ pub enum ChainFinding {
     /// An event with no root sits inside a sealed root's window: it is in a
     /// sealed range but attested by nothing.
     UnsealedInSealedRange { index: usize, at: DateTime<Utc> },
+    /// An event with no root sits outside every sealed root's window when the
+    /// bundle carries at least one sealed root: it is attested by nothing.
+    UnsealedOutsideSealedRange { index: usize, at: DateTime<Utc> },
+    /// A sealed root's `start` or `end` carries non-zero sub-microsecond
+    /// nanoseconds, which are not bound by the root signature (microseconds only).
+    SubMicrosecondRootWindow { root_id: String, field: String, nanos: u32 },
     /// A root's chain fields are malformed or half-present.
     MalformedLink { root_id: String, detail: String },
     /// Chained roots skip a sequence number: a root was removed.
@@ -285,7 +291,10 @@ impl ChainFinding {
     /// sealed window without anyone deleting anything.
     #[must_use]
     pub fn alleges_tampering(&self) -> bool {
-        !matches!(self, Self::UnsealedInSealedRange { .. })
+        !matches!(
+            self,
+            Self::UnsealedInSealedRange { .. } | Self::UnsealedOutsideSealedRange { .. }
+        )
     }
 }
 
@@ -974,6 +983,9 @@ pub fn verify_bundle_with_precision_cap(
 
     let (chain_findings, unattested_tolerated) = chain_findings(bundle);
     let chain_tampered = chain_findings.iter().any(ChainFinding::alleges_tampering);
+    let leaves_total: u64 = root_results.iter().map(|r| r.leaves_used).sum();
+    let events_total = bundle.events.len() as u64;
+    let has_unattested_leaves = !bundle.roots.is_empty() && leaves_total < events_total;
 
     let all_ok = integrity_ok
         && coverage_ok
@@ -981,6 +993,7 @@ pub fn verify_bundle_with_precision_cap(
         && bundle_digest_ok
         && chain_findings.is_empty()
         && unattested_tolerated == 0
+        && !has_unattested_leaves
         && precision_explained == 0
         && precision_unchecked == 0
         && unsupported_hash_versions.is_empty();
@@ -1024,6 +1037,8 @@ pub fn verify_bundle_with_precision_cap(
         ProofVerdict::LegacyPrecisionMismatch
     } else if unattested_tolerated > 0 {
         ProofVerdict::VerifiedWithUnattested
+    } else if has_unattested_leaves {
+        ProofVerdict::UnattestedEvents
     } else {
         ProofVerdict::Verified
     };
@@ -1095,7 +1110,9 @@ fn chain_findings(bundle: &AuditProofBundle) -> (Vec<ChainFinding>, u64) {
                 // events behind on healthy installs.
                 let mut tolerate = false;
                 let mut finding = false;
+                let mut in_any_window = false;
                 for r in bundle.roots.iter().filter(|r| e.at >= r.start && e.at < r.end) {
+                    in_any_window = true;
                     if r.seal_seq.is_none() {
                         tolerate = true;
                     } else {
@@ -1106,8 +1123,31 @@ fn chain_findings(bundle: &AuditProofBundle) -> (Vec<ChainFinding>, u64) {
                     out.push(ChainFinding::UnsealedInSealedRange { index, at: e.at });
                 } else if tolerate {
                     tolerated += 1;
+                } else if !bundle.roots.is_empty() && !in_any_window {
+                    out.push(ChainFinding::UnsealedOutsideSealedRange { index, at: e.at });
                 }
             }
+        }
+    }
+
+    // Root window edges must stay microsecond-aligned because root signatures
+    // bind `timestamp_micros()` only.
+    for r in &bundle.roots {
+        let start_ns = r.start.timestamp_subsec_nanos();
+        if start_ns % 1_000 != 0 {
+            out.push(ChainFinding::SubMicrosecondRootWindow {
+                root_id: r.id.clone(),
+                field: "start".to_string(),
+                nanos: start_ns,
+            });
+        }
+        let end_ns = r.end.timestamp_subsec_nanos();
+        if end_ns % 1_000 != 0 {
+            out.push(ChainFinding::SubMicrosecondRootWindow {
+                root_id: r.id.clone(),
+                field: "end".to_string(),
+                nanos: end_ns,
+            });
         }
     }
 
@@ -1193,13 +1233,66 @@ fn chain_findings(bundle: &AuditProofBundle) -> (Vec<ChainFinding>, u64) {
     (out, tolerated)
 }
 
+fn check_rfc3339_fraction_precision(field: &str, value: &str) -> Result<(), String> {
+    if let Some((_, tail)) = value.split_once('.') {
+        let frac_len = tail.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if frac_len > 9 {
+            return Err(format!(
+                "{field} timestamp {value:?} has {frac_len} fractional-second digits (max 9 for nanoseconds)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate raw timestamp strings in a proof-bundle JSON before deserialization
+/// into `DateTime<Utc>`, rejecting >9 fractional-second digits that parsers
+/// would otherwise silently truncate or round.
+pub fn validate_bundle_json_timestamps(bundle_json: &str) -> Result<(), String> {
+    let raw: serde_json::Value =
+        serde_json::from_str(bundle_json).map_err(|e| format!("invalid JSON: {e}"))?;
+    if let Some(range) = raw.get("range").and_then(|v| v.as_object()) {
+        for key in ["from", "to"] {
+            if let Some(s) = range.get(key).and_then(|v| v.as_str()) {
+                check_rfc3339_fraction_precision(&format!("range.{key}"), s)?;
+            }
+        }
+    }
+    if let Some(roots) = raw.get("roots").and_then(|v| v.as_array()) {
+        for (i, root) in roots.iter().enumerate() {
+            if let Some(obj) = root.as_object() {
+                for key in ["start", "end"] {
+                    if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+                        check_rfc3339_fraction_precision(&format!("roots[{i}].{key}"), s)?;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(events) = raw.get("events").and_then(|v| v.as_array()) {
+        for (i, ev) in events.iter().enumerate() {
+            if let Some(s) = ev.get("at").and_then(|v| v.as_str()) {
+                check_rfc3339_fraction_precision(&format!("events[{i}].at"), s)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parse an audit-proof bundle JSON after rejecting >9 fractional-second digits
+/// in raw timestamp strings.
+pub fn parse_bundle_json(bundle_json: &str) -> anyhow::Result<AuditProofBundle> {
+    validate_bundle_json_timestamps(bundle_json).map_err(anyhow::Error::msg)?;
+    Ok(serde_json::from_str(bundle_json)?)
+}
+
 /// Convenience wrapper for CLI / auditor use: parse a JSON bundle and an
 /// optional hex public key, then verify.
 pub fn verify_bundle_json(
     bundle_json: &str,
     public_key_hex: Option<&str>,
 ) -> anyhow::Result<ProofVerification> {
-    let bundle: AuditProofBundle = serde_json::from_str(bundle_json)?;
+    let bundle = parse_bundle_json(bundle_json)?;
     let pk_bytes = match public_key_hex {
         Some(h) => Some(hex::decode(h.trim())?),
         None => None,
@@ -1273,7 +1366,16 @@ fn build_summary(
             "{n_events} events, 0 sealed roots: this window has not been sealed, so there is no signed proof yet. Seal the range first."
         );
     }
-    let mut parts = vec![format!("{n_events} events across {n_roots} sealed root(s)")];
+    let leaves_total: u64 = root_results.iter().map(|r| r.leaves_used).sum();
+    let header = if leaves_total < n_events {
+        format!(
+            "{n_events} events ({leaves_total} attested across {n_roots} sealed root(s), {} unattested)",
+            n_events - leaves_total
+        )
+    } else {
+        format!("{n_events} events across {n_roots} sealed root(s)")
+    };
+    let mut parts = vec![header];
     match verdict {
         // Unreachable (the n_roots == 0 branch above returns), but an
         // offline verifier must never panic on a hostile bundle.
@@ -1290,7 +1392,7 @@ fn build_summary(
             parts.push("INCONCLUSIVE: the export is too large for the legacy precision check (more pre-fix nanosecond rows than --max-precision-checks), so some roots could not be judged. Narrow the export or re-run with a larger --max-precision-checks N. Not a tampering finding, and not a pass".to_string());
         }
         ProofVerdict::LegacyPrecisionMismatch => {
-            parts.push("events re-derive to every sealed Merkle root (VERIFIED), but some events in legacy roots carry hashes taken at nanosecond precision the row no longer keeps; their fields are proven unchanged (not a tampering finding)".to_string());
+            parts.push("legacy precision mismatch: each affected event's non-timestamp fields and microsecond timestamp are unchanged and its attested nanosecond hash reproduces the sealed Merkle root (not a tampering finding), though the displayed timestamp is truncated to microseconds while the attested hash covers sub-microsecond nanoseconds (001-999 ns) not retained on the row".to_string());
         }
         ProofVerdict::VerifiedWithUnattested => {
             parts.push("events re-derive to every sealed Merkle root and every signature verified (VERIFIED), but some events sit unsealed in a legacy window and are attested by nothing".to_string());
@@ -1310,7 +1412,18 @@ fn build_summary(
             parts.push("the carried event list does not match its recorded digest; the bundle was altered after export".to_string());
         }
         ProofVerdict::UnattestedEvents => {
-            parts.push("events inside a sealed window are attested by no root (late or backdated inserts); not a tampering finding, but not a pass".to_string());
+            let has_outside = chain_findings
+                .iter()
+                .any(|f| matches!(f, ChainFinding::UnsealedOutsideSealedRange { .. }));
+            let has_inside = chain_findings
+                .iter()
+                .any(|f| matches!(f, ChainFinding::UnsealedInSealedRange { .. }));
+            let msg = match (has_inside, has_outside) {
+                (true, true) => "events inside and outside sealed windows are attested by no root; not a tampering finding, but not a pass",
+                (false, true) => "events outside every sealed window are attested by no root; not a tampering finding, but not a pass",
+                _ => "events inside a sealed window are attested by no root (late or backdated inserts); not a tampering finding, but not a pass",
+            };
+            parts.push(msg.to_string());
         }
         ProofVerdict::IntegrityFailed => {
             parts.push("Merkle re-derivation FAILED for a fully-covered root: the events do not match what was sealed (INTEGRITY FAILURE)".to_string());
@@ -2810,5 +2923,67 @@ mod tests {
         let v_weak = verify_bundle(&bundle, Some(&weak_pk));
         assert!(!v_weak.signatures_ok);
         assert!(!v_weak.all_ok);
+    }
+
+    #[test]
+    fn unsealed_event_outside_every_window_is_unattested_not_verified() {
+        let signer = SigningKey::from_bytes(&[7u8; 32]);
+        let (events, start, end) = fixtures();
+        // Timestamp strictly after the sealed root's end window.
+        let bundle = with_event(
+            build_signed_bundle(&events, start, end, &signer),
+            proof_event(&ev(1_700_000_999, "outside", "doc:99"), false),
+        );
+        let v = verify_bundle(&bundle, Some(signer.verifying_key().as_bytes()));
+        assert_eq!(v.verdict, ProofVerdict::UnattestedEvents, "{}", v.summary);
+        assert!(!v.all_ok);
+        assert!(!v.verdict.alleges_tampering());
+        assert!(v.chain_findings.iter().any(|f| matches!(
+            f,
+            ChainFinding::UnsealedOutsideSealedRange { .. }
+        )));
+        assert!(
+            v.summary.contains("unattested"),
+            "summary should disclose unattested count: {}",
+            v.summary
+        );
+    }
+
+    #[test]
+    fn sub_microsecond_root_window_edges_are_flagged_chain_broken() {
+        let signer = SigningKey::from_bytes(&[7u8; 32]);
+        let (events, start, end) = fixtures();
+        let mut bundle = build_signed_bundle(&events, start, end, &signer);
+        bundle.roots[0].end = end + chrono::Duration::nanoseconds(42);
+        let v = verify_bundle(&bundle, Some(signer.verifying_key().as_bytes()));
+        assert_eq!(v.verdict, ProofVerdict::ChainBroken, "{}", v.summary);
+        assert!(!v.all_ok);
+        assert!(v.chain_findings.iter().any(|f| matches!(
+            f,
+            ChainFinding::SubMicrosecondRootWindow { ref field, nanos, .. }
+                if field == "end" && nanos % 1_000 == 42
+        )));
+    }
+
+    #[test]
+    fn raw_timestamps_with_more_than_9_fractional_digits_are_rejected() {
+        let signer = SigningKey::from_bytes(&[7u8; 32]);
+        let (events, start, end) = fixtures();
+        let bundle = build_signed_bundle(&events, start, end, &signer);
+        let mut value = serde_json::to_value(&bundle).unwrap();
+        value["events"][0]["at"] = serde_json::json!("2026-10-26T13:14:50.1234567891Z");
+        let err = parse_bundle_json(&value.to_string()).unwrap_err();
+        assert!(err.to_string().contains("fractional-second digits"), "{err}");
+    }
+
+    #[test]
+    fn legacy_precision_mismatch_summary_distinguishes_attested_vs_displayed() {
+        let signer = SigningKey::from_bytes(&[7u8; 32]);
+        let bundle = nanosecond_legacy_bundle(&signer);
+        let v = verify_bundle(&bundle, Some(signer.verifying_key().as_bytes()));
+        assert_eq!(v.verdict, ProofVerdict::LegacyPrecisionMismatch);
+        assert!(v.summary.contains("attested nanosecond hash"), "{}", v.summary);
+        assert!(v.summary.contains("displayed timestamp"), "{}", v.summary);
+        assert!(!v.summary.contains("(VERIFIED)"), "{}", v.summary);
     }
 }
