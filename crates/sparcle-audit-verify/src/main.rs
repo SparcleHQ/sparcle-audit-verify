@@ -8,7 +8,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use sparcle_audit_proof::{
-    verify_bundle_with_precision_cap, AuditProofBundle, ProofVerdict, RootCoverage, SignatureCheck,
+    parse_bundle_json, verify_bundle_with_precision_cap, ProofVerdict, RootCoverage,
+    SignatureCheck,
 };
 
 #[derive(Parser)]
@@ -83,7 +84,7 @@ fn run_verify(args: VerifyArgs) -> ExitCode {
         },
         (None, None) => None,
     };
-    let bundle: AuditProofBundle = match serde_json::from_str(&bundle_json) {
+    let bundle = match parse_bundle_json(&bundle_json) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("error: invalid audit-proof bundle JSON: {e}");

@@ -13,29 +13,97 @@ Merkle tree: RFC 6962-style domain separation (leaf=0x00, node=0x01; odd node pr
 import argparse
 import hashlib
 import json
+import re
 import struct
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+
+SIGN_PAYLOAD_SCHEME_LEGACY = "bolt/v1-binary48"
+SIGN_PAYLOAD_SCHEME_CHAINED = "bolt/v1-binary48+chain-v1"
+ROOT_PAYLOAD_LABEL_V1 = b"bolt-audit-root/v1"
+EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+_RFC3339_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?([Zz]|[+-]\d{2}:\d{2})$"
+)
+
+
+def reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict:
+    obj: dict = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError(f"duplicate JSON key: {k!r}")
+        obj[k] = v
+    return obj
+
+
+def load_bundle_json(text: str) -> dict:
+    data = json.loads(text, object_pairs_hook=reject_duplicate_keys)
+    if not isinstance(data, dict):
+        raise ValueError("proof bundle root must be a JSON object")
+    return data
+
+
+def parse_rfc3339_utc(iso_str: str) -> tuple[datetime, int, bool]:
+    """Parse RFC 3339 timestamp with lowercase t/z, leap seconds (:60), and <=9 fractional digits.
+
+    Returns `(utc_dt_without_subsec, subsec_nanos, is_leap_second)`.
+    """
+    if not isinstance(iso_str, str):
+        raise ValueError(f"timestamp must be a string, got {type(iso_str).__name__}")
+    m = _RFC3339_RE.match(iso_str)
+    if not m:
+        raise ValueError(f"invalid RFC 3339 timestamp: {iso_str!r}")
+    year, month, day, hour, minute, second = (int(m.group(i)) for i in range(1, 7))
+    frac_str = m.group(7) or ""
+    if len(frac_str) > 9:
+        raise ValueError(
+            f"timestamp {iso_str!r} has {len(frac_str)} fractional-second digits (max 9 for nanoseconds)"
+        )
+    frac_ns = int((frac_str + "000000000")[:9])
+    tz_str = m.group(8)
+    if tz_str in ("Z", "z"):
+        tz = timezone.utc
+    else:
+        sign = 1 if tz_str[0] == "+" else -1
+        tz_h, tz_m = int(tz_str[1:3]), int(tz_str[4:6])
+        if tz_h > 23 or tz_m > 59:
+            raise ValueError(f"invalid timezone offset in timestamp: {iso_str!r}")
+        tz = timezone(timedelta(minutes=sign * (tz_h * 60 + tz_m)))
+
+    is_leap = second == 60
+    if is_leap:
+        # RFC 3339 permits :60 only at UTC 23:59:60 (minute 59 in UTC after offset conversion).
+        dt_base = datetime(year, month, day, hour, minute, 59, tzinfo=tz).astimezone(timezone.utc)
+        if dt_base.minute != 59:
+            raise ValueError(f"leap second only valid at minute 59 in UTC: {iso_str!r}")
+        return dt_base, frac_ns, True
+
+    dt_utc = datetime(year, month, day, hour, minute, second, tzinfo=tz).astimezone(timezone.utc)
+    return dt_utc, frac_ns, False
 
 
 def fmt_nanos_utc(iso_str: str) -> str:
-    s = iso_str.replace("Z", "+00:00")
-    frac = 0
-    if "." in s:
-        head, tail = s.split(".", 1)
-        tz_pos = max(tail.find("+"), tail.find("-"))
-        fstr, tz = (tail[:tz_pos], tail[tz_pos:]) if tz_pos >= 0 else (tail, "+00:00")
-        frac = int((fstr + "000000000")[:9])
-        dt = datetime.fromisoformat(head + tz).astimezone(timezone.utc)
-    else:
-        dt = datetime.fromisoformat(s).astimezone(timezone.utc)
-    return f"{dt.strftime('%Y-%m-%dT%H:%M:%S')}.{frac:09d}Z"
+    dt_utc, frac_ns, is_leap = parse_rfc3339_utc(iso_str)
+    if is_leap:
+        base = dt_utc.strftime("%Y-%m-%dT%H:%M:60")
+        return f"{base}.{frac_ns:09d}Z"
+    return f"{dt_utc.strftime('%Y-%m-%dT%H:%M:%S')}.{frac_ns:09d}Z"
+
+
+def to_unix_micros_and_nanos(iso_str: str) -> tuple[int, int]:
+    dt_utc, frac_ns, is_leap = parse_rfc3339_utc(iso_str)
+    delta = dt_utc - EPOCH_UTC
+    whole_secs = delta.days * 86_400 + delta.seconds
+    if is_leap:
+        # Follow POSIX/chrono convention: 23:59:60 maps to 00:00:00 next second in Unix epoch.
+        whole_secs += 1
+    return whole_secs * 1_000_000 + (frac_ns // 1_000), frac_ns
 
 
 def to_unix_micros(iso_str: str) -> int:
-    s = iso_str.replace("Z", "+00:00")
-    dt = datetime.fromisoformat(s).astimezone(timezone.utc)
-    return int(round(dt.timestamp() * 1_000_000))
+    us, _ = to_unix_micros_and_nanos(iso_str)
+    return us
 
 
 def canonical_event_hash(ev: dict, hash_version: int) -> bytes:
@@ -74,6 +142,43 @@ def merkle_root(leaves: list[bytes]) -> bytes:
     return layer[0]
 
 
+def root_sign_payload(
+    root_bytes: bytes,
+    start_us: int,
+    end_us: int,
+    link: tuple[bytes, int] | None,
+) -> bytes:
+    if link is None:
+        return root_bytes + struct.pack(">qq", start_us, end_us)
+    prev_root_bytes, seal_seq = link
+    return (
+        ROOT_PAYLOAD_LABEL_V1
+        + root_bytes
+        + struct.pack(">qq", start_us, end_us)
+        + prev_root_bytes
+        + struct.pack(">Q", seal_seq)
+    )
+
+
+def parse_root_link(root: dict) -> tuple[tuple[bytes, int] | None, str | None]:
+    has_seq = root.get("seal_seq") is not None
+    has_prev = root.get("prev_root_hex") is not None
+    if not has_seq and not has_prev:
+        return None, None
+    if has_seq != has_prev:
+        return None, "seal_seq and prev_root_hex must be both present or both absent"
+    seq = root["seal_seq"]
+    if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
+        return None, f"seal_seq {seq!r} is not a positive sequence number"
+    try:
+        prev_bytes = bytes.fromhex(root["prev_root_hex"])
+    except (TypeError, ValueError):
+        return None, "prev_root_hex is not valid hex"
+    if len(prev_bytes) != 32:
+        return None, "prev_root_hex is not 32 bytes of hex"
+    return (prev_bytes, seq), None
+
+
 def verify_ed25519(pubkey_bytes: bytes, sig_bytes: bytes, msg: bytes) -> str:
     try:
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -85,7 +190,297 @@ def verify_ed25519(pubkey_bytes: bytes, sig_bytes: bytes, msg: bytes) -> str:
             VerifyKey(pubkey_bytes).verify(msg, sig_bytes)
             return "VALID"
         except ImportError:
-            return "SKIPPED (install `cryptography` or `pynacl` for Ed25519 signature check)"
+            return "SKIPPED"
+
+
+def verify_bundle(bundle: dict, pk: bytes | None = None) -> tuple[int, dict]:
+    events = bundle["events"]
+    roots = bundle["roots"]
+    scheme = bundle.get("sign_payload_scheme", SIGN_PAYLOAD_SCHEME_LEGACY)
+    chained_scheme = scheme == SIGN_PAYLOAD_SCHEME_CHAINED
+    scheme_ok = chained_scheme or scheme == SIGN_PAYLOAD_SCHEME_LEGACY
+
+    # 1. Re-hash events and check hash domain versions.
+    unsupported_versions: list[int] = []
+    recomputed: list[bytes] = []
+    for e in events:
+        hv = e.get("hash_version", 1)
+        if not isinstance(hv, int) or isinstance(hv, bool) or hv not in (1, 2, 3):
+            if hv not in unsupported_versions:
+                unsupported_versions.append(hv)
+            recomputed.append(b"\xff" * 32)
+            continue
+        recomputed.append(canonical_event_hash(e, hv))
+
+    if unsupported_versions:
+        return 7, {
+            "verdict": "unsupported_hash_domain",
+            "unsupported_hash_versions": unsupported_versions,
+            "summary": f"unsupported hash domain version(s): {unsupported_versions}",
+        }
+
+    # 2. Bundle digest over carried hashes.
+    digest_ok = True
+    if "sha256_of_event_hashes" in bundle:
+        try:
+            raw_parts = []
+            for e in events:
+                b = bytes.fromhex(e["event_hash_hex"])
+                if len(b) != 32:
+                    digest_ok = False
+                    break
+                raw_parts.append(b)
+            if digest_ok:
+                digest_ok = hashlib.sha256(b"".join(raw_parts)).hexdigest() == bundle["sha256_of_event_hashes"]
+        except (KeyError, TypeError, ValueError):
+            digest_ok = False
+
+    # 3. Validate bundle range.
+    integrity_ok = True
+    bundle_range = bundle.get("range")
+    if isinstance(bundle_range, dict) and "from" in bundle_range and "to" in bundle_range:
+        if to_unix_micros(bundle_range["from"]) > to_unix_micros(bundle_range["to"]):
+            integrity_ok = False
+
+    # 4. Per-root checks (coverage, Merkle, signature, sub-microsecond window edges).
+    chain_findings: list[dict] = []
+    unattested_tolerated = 0
+    coverage_ok = True
+    signatures_ok = pk is not None and len(roots) > 0
+    conclusive_sig_failed = False
+    root_results: list[dict] = []
+
+    root_windows: list[tuple[dict, int, int, tuple[bytes, int] | None]] = []
+    root_ids = {r.get("id") for r in roots if r.get("id")}
+
+    for r in roots:
+        start_us, start_ns = to_unix_micros_and_nanos(r["start"])
+        end_us, end_ns = to_unix_micros_and_nanos(r["end"])
+        if start_us > end_us:
+            integrity_ok = False
+        if start_ns % 1_000 != 0:
+            chain_findings.append({
+                "kind": "sub_microsecond_root_window",
+                "root_id": r.get("id", ""),
+                "field": "start",
+                "nanos": start_ns,
+            })
+        if end_ns % 1_000 != 0:
+            chain_findings.append({
+                "kind": "sub_microsecond_root_window",
+                "root_id": r.get("id", ""),
+                "field": "end",
+                "nanos": end_ns,
+            })
+        link, link_err = parse_root_link(r)
+        if link_err is not None:
+            chain_findings.append({
+                "kind": "malformed_link",
+                "root_id": r.get("id", ""),
+                "detail": link_err,
+            })
+        root_windows.append((r, start_us, end_us, link))
+
+        rid = r.get("id") or ""
+        subset_leaves = [
+            recomputed[idx]
+            for idx, e in enumerate(events)
+            if rid and e.get("merkle_root_id") == rid
+        ]
+        leaves_used = len(subset_leaves)
+        derived = merkle_root(subset_leaves).hex()
+        merkle_ok = derived == r.get("root_hex")
+
+        claimed = r.get("event_count", 0)
+        if not isinstance(claimed, int) or isinstance(claimed, bool) or claimed <= 0:
+            coverage = "unknown"
+            coverage_ok = False
+            conclusive = True
+        elif leaves_used == claimed:
+            coverage = "complete"
+            conclusive = True
+        elif leaves_used < claimed:
+            coverage = "truncated"
+            coverage_ok = False
+            conclusive = False
+        else:
+            coverage = "excess"
+            coverage_ok = False
+            conclusive = True
+
+        if not merkle_ok and conclusive:
+            integrity_ok = False
+
+        if pk is None:
+            sig_status = "NOT_CHECKED"
+        elif not scheme_ok:
+            sig_status = f"UNSUPPORTED (unknown sign_payload_scheme {scheme!r})"
+        elif r.get("seal_seq") is not None and not chained_scheme:
+            sig_status = "UNSUPPORTED (chained root in legacy scheme bundle)"
+        elif chained_scheme and not str(r.get("kid", "")).strip():
+            sig_status = "UNSUPPORTED (root is missing signing key id)"
+        elif link_err is not None:
+            sig_status = f"UNSUPPORTED ({link_err})"
+        else:
+            try:
+                if "signature_hex" in r:
+                    sig_bytes = bytes.fromhex(r["signature_hex"])
+                elif isinstance(r.get("signature"), list):
+                    sig_bytes = bytes(r["signature"])
+                else:
+                    sig_bytes = bytes.fromhex(r["signature"])
+                if len(sig_bytes) != 64 or len(pk) != 32:
+                    sig_status = "UNSUPPORTED (Ed25519 requires 32-byte key and 64-byte signature)"
+                else:
+                    payload = root_sign_payload(bytes.fromhex(derived), start_us, end_us, link)
+                    sig_status = verify_ed25519(pk, sig_bytes, payload)
+            except Exception as exc:
+                sig_status = f"INVALID ({exc})"
+
+        if sig_status not in ("VALID", "SKIPPED"):
+            signatures_ok = False
+            if pk is not None and conclusive:
+                conclusive_sig_failed = True
+
+        root_results.append({
+            "merkle_ok": merkle_ok,
+            "leaves_used": leaves_used,
+            "event_count_claimed": max(0, claimed) if isinstance(claimed, int) else 0,
+            "coverage": coverage,
+            "signature": sig_status,
+        })
+
+    # 5. Event-to-root structural checks (mirroring Rust `chain_findings()`).
+    for idx, e in enumerate(events):
+        rid = e.get("merkle_root_id")
+        if rid is not None:
+            if rid not in root_ids:
+                chain_findings.append({
+                    "kind": "orphan_event",
+                    "index": idx,
+                    "merkle_root_id": rid,
+                })
+        else:
+            ev_us = to_unix_micros(e["at"])
+            tolerate = False
+            finding = False
+            in_any_window = False
+            for r, start_us, end_us, _ in root_windows:
+                if start_us <= ev_us < end_us:
+                    in_any_window = True
+                    if r.get("seal_seq") is None:
+                        tolerate = True
+                    else:
+                        finding = True
+            if finding:
+                chain_findings.append({"kind": "unsealed_in_sealed_range", "index": idx})
+            elif tolerate:
+                unattested_tolerated += 1
+            elif roots and not in_any_window:
+                chain_findings.append({"kind": "unsealed_outside_sealed_range", "index": idx})
+
+    # 6. Chained root sequence, prev_root, window gaps/overlaps, and legacy cutoff.
+    legacy = [(r, s, e) for r, s, e, l in root_windows if l is None and parse_root_link(r)[1] is None]
+    chained = [(r, s, e, l) for r, s, e, l in root_windows if l is not None]
+    if chained:
+        chained.sort(key=lambda item: item[3][1])
+        first_r, first_s, first_e, (first_prev, first_seq) = chained[0]
+        anchor = None
+        if first_seq == 1 and first_prev != b"\x00" * 32:
+            for lr, ls, le in legacy:
+                try:
+                    if bytes.fromhex(lr.get("root_hex", "")) == first_prev:
+                        anchor = (lr, ls, le)
+                        break
+                except ValueError:
+                    pass
+        legacy_cutoff = anchor[2] if anchor is not None else first_s
+        for lr, ls, le in legacy:
+            if le > legacy_cutoff:
+                chain_findings.append({"kind": "legacy_root_after_chain", "root_id": lr.get("id", "")})
+
+        if legacy and first_seq != 1:
+            chain_findings.append({"kind": "seq_gap", "expected": 1, "found": first_seq})
+        elif legacy and first_seq == 1 and first_prev != b"\x00" * 32 and anchor is None:
+            chain_findings.append({"kind": "prev_root_mismatch", "seal_seq": 1})
+
+        covered_to = anchor[2] if anchor is not None else (max((le for _, _, le in legacy), default=None))
+        chained_to = None
+        prev_item = None
+        for r, s, e, (prev_bytes, seq) in chained:
+            if chained_to is not None and s < chained_to:
+                chain_findings.append({"kind": "window_overlap", "seal_seq": seq})
+            chained_to = e if chained_to is None else max(chained_to, e)
+            if prev_item is not None:
+                pr, _, _, (_, pseq) = prev_item
+                if seq == pseq:
+                    chain_findings.append({"kind": "duplicate_seq", "seal_seq": seq})
+                elif seq != pseq + 1:
+                    chain_findings.append({"kind": "seq_gap", "expected": pseq + 1, "found": seq})
+                else:
+                    try:
+                        expected_prev = bytes.fromhex(pr.get("root_hex", ""))
+                    except ValueError:
+                        expected_prev = None
+                    if expected_prev != prev_bytes:
+                        chain_findings.append({"kind": "prev_root_mismatch", "seal_seq": seq})
+            if covered_to is not None and s > covered_to:
+                chain_findings.append({"kind": "window_gap", "seal_seq": seq})
+            covered_to = e if covered_to is None else max(covered_to, e)
+            prev_item = (r, s, e, (prev_bytes, seq))
+
+    non_tampering = {"unsealed_in_sealed_range", "unsealed_outside_sealed_range"}
+    chain_tampered = any(f["kind"] not in non_tampering for f in chain_findings)
+    leaves_total = sum(rr["leaves_used"] for rr in root_results)
+    has_unattested_leaves = bool(roots) and leaves_total < len(events)
+
+    if not roots and not chain_tampered:
+        code, verdict = 6, "unsealed"
+    elif not integrity_ok:
+        code, verdict = 2, "integrity_failed"
+    elif chain_tampered:
+        code, verdict = 8, "chain_broken"
+    elif conclusive_sig_failed:
+        code, verdict = 3, "signature_failed"
+    elif not coverage_ok:
+        code, verdict = 4, "incomplete"
+    elif pk is not None and not signatures_ok:
+        code, verdict = 3, "signature_failed"
+    elif not digest_ok:
+        code, verdict = 9, "bundle_digest_mismatch"
+    elif chain_findings:
+        code, verdict = 10, "unattested_events"
+    elif pk is None:
+        code, verdict = 5, "verified_unsigned"
+    elif unattested_tolerated > 0:
+        code, verdict = 11, "verified_with_unattested"
+    elif has_unattested_leaves:
+        code, verdict = 10, "unattested_events"
+    else:
+        code, verdict = 0, "verified"
+
+    if leaves_total < len(events):
+        summary = (
+            f"{len(events)} events ({leaves_total} attested across {len(roots)} sealed root(s), "
+            f"{len(events) - leaves_total} unattested): {verdict}"
+        )
+    else:
+        summary = f"{len(events)} events across {len(roots)} sealed root(s): {verdict}"
+
+    return code, {
+        "verdict": verdict,
+        "events_total": len(events),
+        "leaves_attested": leaves_total,
+        "roots_total": len(roots),
+        "root_results": root_results,
+        "chain_findings": chain_findings,
+        "unattested_tolerated": unattested_tolerated,
+        "bundle_digest_ok": digest_ok,
+        "coverage_ok": coverage_ok,
+        "integrity_ok": integrity_ok,
+        "signatures_ok": signatures_ok,
+        "summary": summary,
+    }
 
 
 def main() -> int:
@@ -94,58 +489,32 @@ def main() -> int:
     ap.add_argument("--pubkey-file")
     args = ap.parse_args()
 
-    bundle = json.load(open(args.bundle, encoding="utf-8"))
-    pk = bytes.fromhex(open(args.pubkey_file, encoding="utf-8").read().strip()) if args.pubkey_file else None
-    events = bundle["events"]
-    roots = bundle["roots"]
-    ok = True
+    try:
+        with open(args.bundle, encoding="utf-8") as fh:
+            bundle = load_bundle_json(fh.read())
+        pk = (
+            bytes.fromhex(open(args.pubkey_file, encoding="utf-8").read().strip())
+            if args.pubkey_file
+            else None
+        )
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
-    if "sha256_of_event_hashes" in bundle:
-        raw_hashes = b"".join(bytes.fromhex(e["event_hash_hex"]) for e in events)
-        digest_raw = hashlib.sha256(raw_hashes).hexdigest()
-        if digest_raw != bundle["sha256_of_event_hashes"]:
-            print(f"bundle digest check: MISMATCH (expected {bundle['sha256_of_event_hashes'][:16]}...)")
-            ok = False
+    try:
+        code, report = verify_bundle(bundle, pk)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
-    for i, root in enumerate(roots, 1):
-        start_us = to_unix_micros(root["start"])
-        end_us = to_unix_micros(root["end"])
-        rid = root.get("id")
-        if rid and any("merkle_root_id" in e for e in events):
-            subset = [e for e in events if e.get("merkle_root_id") == rid]
-        else:
-            subset = [e for e in events if start_us <= to_unix_micros(e["at"]) < end_us]
-        leaves = []
-        versions = set()
-        for e in subset:
-            hv = int(e.get("hash_version", root.get("hash_version", 1)))
-            if hv not in (1, 2, 3):
-                print(f"root {i}: UNSUPPORTED hash_version={hv}")
-                return 7
-            versions.add(hv)
-            leaves.append(canonical_event_hash(e, hv))
-        derived = merkle_root(leaves).hex()
-        merkle_ok = derived == root["root_hex"]
-        sig_status = "NOT_CHECKED"
-        if pk is not None and merkle_ok:
-            root_bytes = bytes.fromhex(root["root_hex"])
-            if "signature_hex" in root:
-                sig_bytes = bytes.fromhex(root["signature_hex"])
-            elif isinstance(root.get("signature"), list):
-                sig_bytes = bytes(root["signature"])
-            else:
-                sig_bytes = bytes.fromhex(root["signature"])
-            payload = root_bytes + struct.pack(">qq", start_us, end_us)
-            try:
-                sig_status = verify_ed25519(pk, sig_bytes, payload)
-            except Exception as exc:
-                sig_status = f"INVALID ({exc})"
-                ok = False
-        if not merkle_ok:
-            ok = False
-        vlabel = ",".join(f"v{v}" for v in sorted(versions)) or "v?"
-        print(f"root {i} ({vlabel}): merkle={'PASS' if merkle_ok else 'FAIL'} leaves={len(leaves)} sig={sig_status}")
-    return 0 if ok else 2
+    for i, rr in enumerate(report.get("root_results", []), 1):
+        print(
+            f"root {i}: merkle={'PASS' if rr['merkle_ok'] else 'FAIL'} "
+            f"coverage={rr['coverage']} leaves={rr['leaves_used']}/{rr['event_count_claimed']} "
+            f"sig={rr['signature']}"
+        )
+    print(f"verdict: {report['verdict']} — {report['summary']}")
+    return code
 
 
 if __name__ == "__main__":
