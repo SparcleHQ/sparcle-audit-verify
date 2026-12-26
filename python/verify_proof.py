@@ -106,6 +106,15 @@ def to_unix_micros(iso_str: str) -> int:
     return us
 
 
+def to_unix_nanos(iso_str: str) -> int:
+    dt_utc, frac_ns, is_leap = parse_rfc3339_utc(iso_str)
+    delta = dt_utc - EPOCH_UTC
+    whole_secs = delta.days * 86_400 + delta.seconds
+    if is_leap:
+        whole_secs += 1
+    return whole_secs * 1_000_000_000 + frac_ns
+
+
 def canonical_event_hash(ev: dict, hash_version: int) -> bytes:
     at = fmt_nanos_utc(ev["at"])
     obj = {
@@ -190,10 +199,14 @@ def verify_ed25519(pubkey_bytes: bytes, sig_bytes: bytes, msg: bytes) -> str:
             VerifyKey(pubkey_bytes).verify(msg, sig_bytes)
             return "VALID"
         except ImportError:
-            return "SKIPPED"
+            return "UNSUPPORTED (no Ed25519 library installed; install cryptography or pynacl)"
 
 
-def verify_bundle(bundle: dict, pk: bytes | None = None) -> tuple[int, dict]:
+def verify_bundle(
+    bundle: dict,
+    pk: bytes | None = None,
+    require_genesis: bool = False,
+) -> tuple[int, dict]:
     events = bundle["events"]
     roots = bundle["roots"]
     scheme = bundle.get("sign_payload_scheme", SIGN_PAYLOAD_SCHEME_LEGACY)
@@ -235,12 +248,15 @@ def verify_bundle(bundle: dict, pk: bytes | None = None) -> tuple[int, dict]:
         except (KeyError, TypeError, ValueError):
             digest_ok = False
 
-    # 3. Validate bundle range.
+    # 3. Validate bundle range (non-optional in ProofBundle contract, matching Rust).
     integrity_ok = True
     bundle_range = bundle.get("range")
-    if isinstance(bundle_range, dict) and "from" in bundle_range and "to" in bundle_range:
-        if to_unix_micros(bundle_range["from"]) > to_unix_micros(bundle_range["to"]):
-            integrity_ok = False
+    if not (isinstance(bundle_range, dict) and "from" in bundle_range and "to" in bundle_range):
+        raise ValueError("bundle must include a 'range' object with 'from' and 'to' timestamps")
+    range_from_ns = to_unix_nanos(bundle_range["from"])
+    range_to_ns = to_unix_nanos(bundle_range["to"])
+    if range_from_ns > range_to_ns:
+        integrity_ok = False
 
     # 4. Per-root checks (coverage, Merkle, signature, sub-microsecond window edges).
     chain_findings: list[dict] = []
@@ -252,12 +268,26 @@ def verify_bundle(bundle: dict, pk: bytes | None = None) -> tuple[int, dict]:
 
     root_windows: list[tuple[dict, int, int, tuple[bytes, int] | None]] = []
     root_ids = {r.get("id") for r in roots if r.get("id")}
+    covered_from_ns: int | None = None
+    covered_from_str = ""
+    covered_to_ns: int | None = None
+    covered_to_str = ""
+    all_roots_ordered = True
 
     for r in roots:
         start_us, start_ns = to_unix_micros_and_nanos(r["start"])
         end_us, end_ns = to_unix_micros_and_nanos(r["end"])
-        if start_us > end_us:
+        start_ns_total = to_unix_nanos(r["start"])
+        end_ns_total = to_unix_nanos(r["end"])
+        if covered_from_ns is None or start_ns_total < covered_from_ns:
+            covered_from_ns = start_ns_total
+            covered_from_str = r["start"]
+        if covered_to_ns is None or end_ns_total > covered_to_ns:
+            covered_to_ns = end_ns_total
+            covered_to_str = r["end"]
+        if start_ns_total > end_ns_total:
             integrity_ok = False
+            all_roots_ordered = False
         if start_ns % 1_000 != 0:
             chain_findings.append({
                 "kind": "sub_microsecond_root_window",
@@ -337,9 +367,12 @@ def verify_bundle(bundle: dict, pk: bytes | None = None) -> tuple[int, dict]:
             except Exception as exc:
                 sig_status = f"INVALID ({exc})"
 
-        if sig_status not in ("VALID", "SKIPPED"):
+        if sig_status != "VALID":
             signatures_ok = False
-            if pk is not None and conclusive:
+            if pk is not None and (
+                conclusive
+                or sig_status.startswith("UNSUPPORTED (no Ed25519 library installed")
+            ):
                 conclusive_sig_failed = True
 
         root_results.append({
@@ -379,7 +412,23 @@ def verify_bundle(bundle: dict, pk: bytes | None = None) -> tuple[int, dict]:
             elif roots and not in_any_window:
                 chain_findings.append({"kind": "unsealed_outside_sealed_range", "index": idx})
 
-    # 6. Chained root sequence, prev_root, window gaps/overlaps, and legacy cutoff.
+    # 6. Range coverage + chained root sequence, prev_root, window gaps/overlaps, and legacy cutoff.
+    if (
+        roots
+        and all_roots_ordered
+        and range_from_ns <= range_to_ns
+        and covered_from_ns is not None
+        and covered_to_ns is not None
+        and (covered_from_ns > range_from_ns or covered_to_ns < range_to_ns)
+    ):
+        chain_findings.append({
+            "kind": "range_uncovered",
+            "range_from": bundle_range["from"],
+            "range_to": bundle_range["to"],
+            "covered_from": covered_from_str,
+            "covered_to": covered_to_str,
+        })
+
     legacy = [(r, s, e) for r, s, e, l in root_windows if l is None and parse_root_link(r)[1] is None]
     chained = [(r, s, e, l) for r, s, e, l in root_windows if l is not None]
     if chained:
@@ -399,9 +448,9 @@ def verify_bundle(bundle: dict, pk: bytes | None = None) -> tuple[int, dict]:
             if le > legacy_cutoff:
                 chain_findings.append({"kind": "legacy_root_after_chain", "root_id": lr.get("id", "")})
 
-        if legacy and first_seq != 1:
+        if (legacy or require_genesis) and first_seq != 1:
             chain_findings.append({"kind": "seq_gap", "expected": 1, "found": first_seq})
-        elif legacy and first_seq == 1 and first_prev != b"\x00" * 32 and anchor is None:
+        elif first_seq == 1 and first_prev != b"\x00" * 32 and anchor is None:
             chain_findings.append({"kind": "prev_root_mismatch", "seal_seq": 1})
 
         covered_to = anchor[2] if anchor is not None else (max((le for _, _, le in legacy), default=None))
@@ -487,6 +536,11 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("bundle")
     ap.add_argument("--pubkey-file")
+    ap.add_argument(
+        "--require-genesis",
+        action="store_true",
+        help="Require chained roots to start at seal_seq 1 (reject mid-chain slices).",
+    )
     args = ap.parse_args()
 
     try:
@@ -502,7 +556,7 @@ def main() -> int:
         return 1
 
     try:
-        code, report = verify_bundle(bundle, pk)
+        code, report = verify_bundle(bundle, pk, require_genesis=args.require_genesis)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

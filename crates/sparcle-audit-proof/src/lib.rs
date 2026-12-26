@@ -283,6 +283,14 @@ pub enum ChainFinding {
     /// A legacy (unchained) root ends after the chain started: legacy roots
     /// are accepted only before the first chained root.
     LegacyRootAfterChain { root_id: String },
+    /// The bundle's declared `range` extends outside the time window covered
+    /// by the carried sealed roots (prefix or suffix root(s) omitted).
+    RangeUncovered {
+        range_from: DateTime<Utc>,
+        range_to: DateTime<Utc>,
+        covered_from: DateTime<Utc>,
+        covered_to: DateTime<Utc>,
+    },
 }
 
 impl ChainFinding {
@@ -350,26 +358,25 @@ pub struct ProofEvent {
     /// before this field existed carries only V1 leaves.
     #[serde(default = "legacy_hash_version")]
     pub hash_version: u32,
+    /// Serving region attested under [`HashVersion::V3`]. `#[serde(default)]`
+    /// so pre-V3 bundles still parse and serialize unchanged when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serving_region: Option<String>,
+    /// Policy version attested under [`HashVersion::V3`]. `#[serde(default)]`
+    /// so pre-V3 bundles still parse and serialize unchanged when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<String>,
 }
 
 impl ProofEvent {
     /// Reconstruct the `AuditEvent` whose canonical encoding is hashed.
     ///
-    /// `lawful_basis` / `purpose` are CARRIED, not defaulted: from
-    /// [`HashVersion::V2`] on they are inside the hash domain, so defaulting
-    /// them here would make the recomputed hash differ from the sealed one for
-    /// every event that has either, and every such proof would fail to verify.
+    /// `lawful_basis` / `purpose` are CARRIED from [`HashVersion::V2`] on,
+    /// and `serving_region` / `policy_version` are CARRIED from
+    /// [`HashVersion::V3`] on, so mutating any attested field in a bundle
+    /// invalidates the recomputed hash.
     ///
     /// `actor` is `None` because no domain hashes it.
-    ///
-    /// `serving_region` / `policy_version` are `None`, and that is worth being
-    /// explicit about, because these two DO become evidence under aeira's hash
-    /// domain V3. Bolt does not seal under V3: it produces no value for either
-    /// field at any emit site, and attesting a field that is structurally
-    /// always empty puts false coverage into the one artifact whose job is to
-    /// not be false. If Bolt ever starts populating them and moves to V3,
-    /// `ProofEvent` must CARRY both fields (`#[serde(default)]` for older
-    /// bundles) in the same change, exactly as this one carries the V2 pair.
     fn to_audit_event(&self) -> AuditEvent {
         AuditEvent {
             at: self.at,
@@ -383,8 +390,8 @@ impl ProofEvent {
             lawful_basis: self.lawful_basis.clone(),
             purpose: self.purpose.clone(),
             actor: None,
-            serving_region: None,
-            policy_version: None,
+            serving_region: self.serving_region.clone(),
+            policy_version: self.policy_version.clone(),
         }
     }
 
@@ -694,6 +701,24 @@ fn precision_explains(e: &ProofEvent, domain: HashVersion) -> Option<[u8; 32]> {
     None
 }
 
+/// Options controlling offline audit-proof verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifyOptions {
+    /// Limit on legacy nanosecond precision checks before returning `Inconclusive`.
+    pub max_precision_checks: usize,
+    /// When `true`, reject chained bundles that do not start at `seal_seq == 1`.
+    pub require_genesis: bool,
+}
+
+impl Default for VerifyOptions {
+    fn default() -> Self {
+        Self {
+            max_precision_checks: MAX_PRECISION_CHECKS,
+            require_genesis: false,
+        }
+    }
+}
+
 /// Verify a proof bundle entirely offline.
 ///
 /// `public_key` is the platform Ed25519 verifying key (32 raw bytes),
@@ -701,7 +726,7 @@ fn precision_explains(e: &ProofEvent, domain: HashVersion) -> Option<[u8; 32]> {
 /// chain (events → root) without checking signatures.
 #[must_use]
 pub fn verify_bundle(bundle: &AuditProofBundle, public_key: Option<&[u8]>) -> ProofVerification {
-    verify_bundle_with_precision_cap(bundle, public_key, MAX_PRECISION_CHECKS)
+    verify_bundle_with_options(bundle, public_key, VerifyOptions::default())
 }
 
 /// [`verify_bundle`] with an explicit cap on how many mismatched legacy rows
@@ -712,6 +737,24 @@ pub fn verify_bundle_with_precision_cap(
     public_key: Option<&[u8]>,
     precision_cap: usize,
 ) -> ProofVerification {
+    verify_bundle_with_options(
+        bundle,
+        public_key,
+        VerifyOptions {
+            max_precision_checks: precision_cap,
+            require_genesis: false,
+        },
+    )
+}
+
+/// [`verify_bundle`] with explicit [`VerifyOptions`].
+#[must_use]
+pub fn verify_bundle_with_options(
+    bundle: &AuditProofBundle,
+    public_key: Option<&[u8]>,
+    opts: VerifyOptions,
+) -> ProofVerification {
+    let precision_cap = opts.max_precision_checks;
     // ── Step 1: re-hash every event from its canonical fields. ───────
     // These re-derived hashes are what the Merkle re-derivation uses, so
     // the events→root binding never trusts the carried hash column.
@@ -981,7 +1024,8 @@ pub fn verify_bundle_with_precision_cap(
         });
     }
 
-    let (chain_findings, unattested_tolerated) = chain_findings(bundle);
+    let (chain_findings, unattested_tolerated) =
+        chain_findings_with_options(bundle, opts.require_genesis);
     let chain_tampered = chain_findings.iter().any(ChainFinding::alleges_tampering);
     let leaves_total: u64 = root_results.iter().map(|r| r.leaves_used).sum();
     let events_total = bundle.events.len() as u64;
@@ -1089,7 +1133,10 @@ pub fn verify_bundle_with_precision_cap(
 /// * Legacy roots are accepted only before the chain: none may end after the
 ///   legacy root the chain's first link names, or, when that anchor is not in
 ///   the bundle, after the first chained root starts.
-fn chain_findings(bundle: &AuditProofBundle) -> (Vec<ChainFinding>, u64) {
+fn chain_findings_with_options(
+    bundle: &AuditProofBundle,
+    require_genesis: bool,
+) -> (Vec<ChainFinding>, u64) {
     let mut out = Vec::new();
     let mut tolerated = 0u64;
 
@@ -1151,6 +1198,28 @@ fn chain_findings(bundle: &AuditProofBundle) -> (Vec<ChainFinding>, u64) {
         }
     }
 
+    // The carried sealed roots must cover the bundle's declared range.
+    // Checked BEFORE the `chained.is_empty()` early return so legacy-only
+    // bundles (and legacy+chained bundles stripped of their chained roots)
+    // cannot silently drop boundary roots while keeping the wider range.
+    // Guarded on every root having `start <= end` so an inverted root is
+    // reported via `integrity_ok = false` rather than a bogus window.
+    if !bundle.roots.is_empty()
+        && bundle.range.from <= bundle.range.to
+        && bundle.roots.iter().all(|r| r.start <= r.end)
+    {
+        let covered_from = bundle.roots.iter().map(|r| r.start).min().unwrap();
+        let covered_to = bundle.roots.iter().map(|r| r.end).max().unwrap();
+        if covered_from > bundle.range.from || covered_to < bundle.range.to {
+            out.push(ChainFinding::RangeUncovered {
+                range_from: bundle.range.from,
+                range_to: bundle.range.to,
+                covered_from,
+                covered_to,
+            });
+        }
+    }
+
     // Split roots into legacy and chained.
     let mut legacy: Vec<&SealedRootRef> = Vec::new();
     let mut chained: Vec<(&SealedRootRef, RootLink)> = Vec::new();
@@ -1182,13 +1251,13 @@ fn chain_findings(bundle: &AuditProofBundle) -> (Vec<ChainFinding>, u64) {
         }
     }
 
-    // With legacy roots in the bundle, the chain's start is in it too, so it
-    // must begin at seq 1: otherwise a deleted first chained root would leave
-    // the remaining links intact and nothing would notice.
-    if !legacy.is_empty() && first_link.seal_seq != 1 {
+    // With legacy roots in the bundle (or when the caller requires genesis),
+    // the chain's start must be seq 1. Independently, any seq 1 root with a
+    // non-zero prev_root must carry its matching legacy anchor root in the
+    // bundle; otherwise dropping the anchor would pass unchecked.
+    if (!legacy.is_empty() || require_genesis) && first_link.seal_seq != 1 {
         out.push(ChainFinding::SeqGap { expected: 1, found: first_link.seal_seq });
-    } else if !legacy.is_empty()
-        && first_link.seal_seq == 1
+    } else if first_link.seal_seq == 1
         && first_link.prev_root != [0u8; 32]
         && anchor.is_none()
     {
@@ -1406,7 +1475,7 @@ fn build_summary(
             parts.push("but at least one signature did NOT verify".to_string());
         }
         ProofVerdict::ChainBroken => {
-            parts.push("the sealed roots do NOT form an unbroken chain: a root is missing, out of sequence, or an event points at a root that is not there (CHAIN BROKEN)".to_string());
+            parts.push("the sealed roots do NOT form an unbroken chain covering the declared range: a root is missing, out of sequence, or an event points at a root that is not there (CHAIN BROKEN)".to_string());
         }
         ProofVerdict::BundleDigestMismatch => {
             parts.push("the carried event list does not match its recorded digest; the bundle was altered after export".to_string());
@@ -1536,6 +1605,8 @@ mod tests {
             sealed,
             merkle_root_id: None,
             hash_version: version.as_u32(),
+            serving_region: e.serving_region.clone(),
+            policy_version: e.policy_version.clone(),
         }
     }
 
@@ -2985,5 +3056,265 @@ mod tests {
         assert!(v.summary.contains("attested nanosecond hash"), "{}", v.summary);
         assert!(v.summary.contains("displayed timestamp"), "{}", v.summary);
         assert!(!v.summary.contains("(VERIFIED)"), "{}", v.summary);
+    }
+
+    #[test]
+    fn dropping_legacy_anchor_fails_with_original_and_rewritten_range() {
+        let signer = SigningKey::from_bytes(&[5u8; 32]);
+        let full = assemble(legacy_then_chain(&signer));
+
+        // 1. Drop legacy anchor and its events, keeping the original declared range.
+        let mut dropped = full.clone();
+        let legacy_id = dropped.roots[0].id.clone();
+        dropped.roots.remove(0);
+        dropped
+            .events
+            .retain(|e| e.merkle_root_id.as_deref() != Some(legacy_id.as_str()));
+        dropped.n_events = dropped.events.len() as u64;
+        let mut digest = Sha256::new();
+        for e in &dropped.events {
+            digest.update(hex::decode(&e.event_hash_hex).unwrap());
+        }
+        dropped.sha256_of_event_hashes = hex::encode(digest.finalize());
+        let v = verify_bundle(&dropped, Some(&signer.verifying_key().to_bytes()));
+        assert_eq!(v.verdict, ProofVerdict::ChainBroken, "{}", v.summary);
+        assert!(v.verdict.alleges_tampering());
+        assert!(!v.all_ok);
+        assert!(v
+            .chain_findings
+            .contains(&ChainFinding::PrevRootMismatch { seal_seq: 1 }));
+        assert!(v
+            .chain_findings
+            .iter()
+            .any(|f| matches!(f, ChainFinding::RangeUncovered { .. })));
+
+        // 2. Even if range.from is rewritten to seq 1's start, non-zero prev_root still fails.
+        dropped.range.from = dropped.roots[0].start;
+        let v2 = verify_bundle(&dropped, Some(&signer.verifying_key().to_bytes()));
+        assert_eq!(v2.verdict, ProofVerdict::ChainBroken, "{}", v2.summary);
+        assert!(v2
+            .chain_findings
+            .contains(&ChainFinding::PrevRootMismatch { seal_seq: 1 }));
+        assert!(!v2
+            .chain_findings
+            .iter()
+            .any(|f| matches!(f, ChainFinding::RangeUncovered { .. })));
+    }
+
+    #[test]
+    fn dropping_prefix_or_suffix_roots_with_original_range_fails_range_uncovered() {
+        let signer = SigningKey::from_bytes(&[5u8; 32]);
+        let full = assemble(legacy_then_chain(&signer));
+
+        // Drop legacy + seq 1 while keeping original range.
+        let mut prefix_dropped = full.clone();
+        let drop_ids = [
+            prefix_dropped.roots[0].id.clone(),
+            prefix_dropped.roots[1].id.clone(),
+        ];
+        prefix_dropped.roots.drain(0..2);
+        prefix_dropped
+            .events
+            .retain(|e| !drop_ids.iter().any(|id| e.merkle_root_id.as_deref() == Some(id.as_str())));
+        prefix_dropped.n_events = prefix_dropped.events.len() as u64;
+        let mut d1 = Sha256::new();
+        for e in &prefix_dropped.events {
+            d1.update(hex::decode(&e.event_hash_hex).unwrap());
+        }
+        prefix_dropped.sha256_of_event_hashes = hex::encode(d1.finalize());
+        let vp = verify_bundle(&prefix_dropped, Some(&signer.verifying_key().to_bytes()));
+        assert_eq!(vp.verdict, ProofVerdict::ChainBroken, "{}", vp.summary);
+        assert!(vp
+            .chain_findings
+            .iter()
+            .any(|f| matches!(f, ChainFinding::RangeUncovered { .. })));
+
+        // Drop suffix root (seq 3) while keeping original range.
+        let mut suffix_dropped = full;
+        let last_id = suffix_dropped.roots.pop().unwrap().id;
+        suffix_dropped
+            .events
+            .retain(|e| e.merkle_root_id.as_deref() != Some(last_id.as_str()));
+        suffix_dropped.n_events = suffix_dropped.events.len() as u64;
+        let mut d2 = Sha256::new();
+        for e in &suffix_dropped.events {
+            d2.update(hex::decode(&e.event_hash_hex).unwrap());
+        }
+        suffix_dropped.sha256_of_event_hashes = hex::encode(d2.finalize());
+        let vs = verify_bundle(&suffix_dropped, Some(&signer.verifying_key().to_bytes()));
+        assert_eq!(vs.verdict, ProofVerdict::ChainBroken, "{}", vs.summary);
+        assert!(vs
+            .chain_findings
+            .iter()
+            .any(|f| matches!(f, ChainFinding::RangeUncovered { .. })));
+    }
+
+    #[test]
+    fn partial_slice_verifies_by_default_and_fails_with_require_genesis() {
+        let signer = SigningKey::from_bytes(&[5u8; 32]);
+        let mut parts = legacy_then_chain(&signer);
+        parts.drain(0..2); // keep only seq 2 and seq 3
+        let slice = assemble(parts);
+        let pk = signer.verifying_key().to_bytes();
+
+        let v_default = verify_bundle(&slice, Some(&pk));
+        assert_eq!(v_default.verdict, ProofVerdict::Verified, "{}", v_default.summary);
+        assert!(v_default.all_ok);
+
+        let v_gen = verify_bundle_with_options(
+            &slice,
+            Some(&pk),
+            VerifyOptions {
+                require_genesis: true,
+                ..VerifyOptions::default()
+            },
+        );
+        assert_eq!(v_gen.verdict, ProofVerdict::ChainBroken, "{}", v_gen.summary);
+        assert!(v_gen
+            .chain_findings
+            .contains(&ChainFinding::SeqGap { expected: 1, found: 2 }));
+    }
+
+    #[test]
+    fn v3_serving_region_and_policy_version_are_attested_and_tamper_evident() {
+        let signer = SigningKey::from_bytes(&[9u8; 32]);
+        let pk = signer.verifying_key().to_bytes();
+        let (mut events, start, end) = fixtures();
+
+        // 1. Populated V3 fields verify when intact and fail on isolated mutation.
+        events[0].serving_region = Some("us-west-2".into());
+        events[0].policy_version = Some("pol-v42".into());
+        let v3_bundle = build_signed_bundle_under(
+            &events,
+            &[HashVersion::V3, HashVersion::V3, HashVersion::V3],
+            start,
+            end,
+            &signer,
+        );
+        let ok = verify_bundle(&v3_bundle, Some(&pk));
+        assert_eq!(ok.verdict, ProofVerdict::Verified, "{}", ok.summary);
+
+        let mut pop_region = v3_bundle.clone();
+        pop_region.events[0].serving_region = Some("ap-south-1".into());
+        assert_eq!(
+            verify_bundle(&pop_region, Some(&pk)).verdict,
+            ProofVerdict::IntegrityFailed
+        );
+
+        let mut pop_policy = v3_bundle;
+        pop_policy.events[0].policy_version = Some("pol-v99".into());
+        assert_eq!(
+            verify_bundle(&pop_policy, Some(&pk)).verdict,
+            ProofVerdict::IntegrityFailed
+        );
+
+        // 2. Null-sealed V3 bundle mutated in JSON fails on isolated field mutation.
+        let (null_events, start2, end2) = fixtures();
+        let null_bundle = build_signed_bundle_under(
+            &null_events,
+            &[HashVersion::V3, HashVersion::V3, HashVersion::V3],
+            start2,
+            end2,
+            &signer,
+        );
+        let base_json = serde_json::to_value(&null_bundle).unwrap();
+
+        let mut null_region = base_json.clone();
+        null_region["events"][0]["serving_region"] = serde_json::json!("eu-central-1");
+        let bad_region = parse_bundle_json(&null_region.to_string()).unwrap();
+        assert_eq!(
+            verify_bundle(&bad_region, Some(&pk)).verdict,
+            ProofVerdict::IntegrityFailed
+        );
+
+        let mut null_policy = base_json;
+        null_policy["events"][0]["policy_version"] = serde_json::json!("pol-tampered");
+        let bad_policy = parse_bundle_json(&null_policy.to_string()).unwrap();
+        assert_eq!(
+            verify_bundle(&bad_policy, Some(&pk)).verdict,
+            ProofVerdict::IntegrityFailed
+        );
+    }
+
+    #[test]
+    fn legacy_only_and_stripped_chain_omission_fail_range_uncovered() {
+        let signer = SigningKey::from_bytes(&[5u8; 32]);
+        let pk = signer.verifying_key().to_bytes();
+
+        // 1. Legacy-only bundle with prefix root dropped while keeping wider range.
+        let r1 = seal_root("leg-1", &[ev(1_700_000_010, "a", "x")], t(0), t(100), None, &signer);
+        let r2 = seal_root("leg-2", &[ev(1_700_000_110, "b", "y")], t(100), t(200), None, &signer);
+        let mut leg_prefix = assemble(vec![r1.clone(), r2.clone()]);
+        let drop_r1 = leg_prefix.roots.remove(0).id;
+        leg_prefix
+            .events
+            .retain(|e| e.merkle_root_id.as_deref() != Some(drop_r1.as_str()));
+        leg_prefix.n_events = leg_prefix.events.len() as u64;
+        let mut d1 = Sha256::new();
+        for e in &leg_prefix.events {
+            d1.update(hex::decode(&e.event_hash_hex).unwrap());
+        }
+        leg_prefix.sha256_of_event_hashes = hex::encode(d1.finalize());
+        let vp = verify_bundle(&leg_prefix, Some(&pk));
+        assert_eq!(vp.verdict, ProofVerdict::ChainBroken, "{}", vp.summary);
+        assert!(vp
+            .chain_findings
+            .iter()
+            .any(|f| matches!(f, ChainFinding::RangeUncovered { .. })));
+
+        // 2. Legacy-only bundle with suffix root dropped while keeping wider range.
+        let mut leg_suffix = assemble(vec![r1, r2]);
+        let drop_r2 = leg_suffix.roots.pop().unwrap().id;
+        leg_suffix
+            .events
+            .retain(|e| e.merkle_root_id.as_deref() != Some(drop_r2.as_str()));
+        leg_suffix.n_events = leg_suffix.events.len() as u64;
+        let mut d2 = Sha256::new();
+        for e in &leg_suffix.events {
+            d2.update(hex::decode(&e.event_hash_hex).unwrap());
+        }
+        leg_suffix.sha256_of_event_hashes = hex::encode(d2.finalize());
+        let vs = verify_bundle(&leg_suffix, Some(&pk));
+        assert_eq!(vs.verdict, ProofVerdict::ChainBroken, "{}", vs.summary);
+        assert!(vs
+            .chain_findings
+            .iter()
+            .any(|f| matches!(f, ChainFinding::RangeUncovered { .. })));
+
+        // 3. Legacy+chained bundle stripped of all chained roots and downgraded to legacy scheme.
+        let mut stripped = assemble(legacy_then_chain(&signer));
+        stripped.roots.truncate(1);
+        let kept_id = stripped.roots[0].id.clone();
+        stripped
+            .events
+            .retain(|e| e.merkle_root_id.as_deref() == Some(kept_id.as_str()));
+        stripped.n_events = stripped.events.len() as u64;
+        stripped.sign_payload_scheme = SIGN_PAYLOAD_SCHEME.into();
+        let mut d3 = Sha256::new();
+        for e in &stripped.events {
+            d3.update(hex::decode(&e.event_hash_hex).unwrap());
+        }
+        stripped.sha256_of_event_hashes = hex::encode(d3.finalize());
+        let vc = verify_bundle(&stripped, Some(&pk));
+        assert_eq!(vc.verdict, ProofVerdict::ChainBroken, "{}", vc.summary);
+        assert!(vc
+            .chain_findings
+            .iter()
+            .any(|f| matches!(f, ChainFinding::RangeUncovered { .. })));
+    }
+
+    #[test]
+    fn inverted_root_window_does_not_emit_bogus_range_uncovered() {
+        let signer = SigningKey::from_bytes(&[7u8; 32]);
+        let (events, start, end) = fixtures();
+        let mut bundle = build_signed_bundle(&events, start, end, &signer);
+        bundle.roots[0].start = end;
+        bundle.roots[0].end = start;
+        let v = verify_bundle(&bundle, Some(signer.verifying_key().as_bytes()));
+        assert_eq!(v.verdict, ProofVerdict::IntegrityFailed);
+        assert!(!v
+            .chain_findings
+            .iter()
+            .any(|f| matches!(f, ChainFinding::RangeUncovered { .. })));
     }
 }
