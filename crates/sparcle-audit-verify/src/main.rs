@@ -8,8 +8,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use sparcle_audit_proof::{
-    parse_bundle_json, verify_bundle_with_precision_cap, ProofVerdict, RootCoverage,
-    SignatureCheck,
+    parse_bundle_json, verify_bundle_with_options, ProofVerdict, RootCoverage,
+    SignatureCheck, VerifyOptions,
 };
 
 #[derive(Parser)]
@@ -45,6 +45,9 @@ struct VerifyArgs {
     /// Limit on legacy nanosecond precision checks before returning exit 14 (Inconclusive).
     #[arg(long, default_value_t = sparcle_audit_proof::MAX_PRECISION_CHECKS)]
     max_precision_checks: usize,
+    /// Require the chained roots to start at seal_seq 1 (reject mid-chain slices).
+    #[arg(long)]
+    require_genesis: bool,
 }
 
 fn main() -> ExitCode {
@@ -102,8 +105,14 @@ fn run_verify(args: VerifyArgs) -> ExitCode {
         None => None,
     };
 
-    let v =
-        verify_bundle_with_precision_cap(&bundle, pk_bytes.as_deref(), args.max_precision_checks);
+    let v = verify_bundle_with_options(
+        &bundle,
+        pk_bytes.as_deref(),
+        VerifyOptions {
+            max_precision_checks: args.max_precision_checks,
+            require_genesis: args.require_genesis,
+        },
+    );
     if args.json {
         match serde_json::to_string_pretty(&v) {
             Ok(s) => println!("{s}"),
@@ -118,6 +127,35 @@ fn run_verify(args: VerifyArgs) -> ExitCode {
         println!("  product : {} (v{})", bundle.product, bundle.version);
         println!("  events  : {}", v.events_total);
         println!("  roots   : {}", v.root_results.len());
+        println!(
+            "  range   : {} .. {}",
+            bundle.range.from.to_rfc3339(),
+            bundle.range.to.to_rfc3339()
+        );
+        if let (Some(c_from), Some(c_to)) = (
+            bundle.roots.iter().map(|r| r.start).min(),
+            bundle.roots.iter().map(|r| r.end).max(),
+        ) {
+            if bundle.roots.iter().any(|r| r.start > r.end) || c_from > c_to {
+                println!(
+                    "  window  : {} .. {} (invalid: inverted root window)",
+                    c_from.to_rfc3339(),
+                    c_to.to_rfc3339()
+                );
+            } else {
+                println!("  window  : {} .. {}", c_from.to_rfc3339(), c_to.to_rfc3339());
+            }
+        }
+        let seqs: Vec<i64> = bundle.roots.iter().filter_map(|r| r.seal_seq).collect();
+        if let (Some(&lo), Some(&hi)) = (seqs.iter().min(), seqs.iter().max()) {
+            if lo < 1 {
+                println!("  chain   : seq {lo}..{hi} (invalid: seal_seq must be >= 1)");
+            } else if lo > 1 {
+                println!("  chain   : seq {lo}..{hi} (mid-chain slice; does not start at seq 1)");
+            } else {
+                println!("  chain   : seq {lo}..{hi}");
+            }
+        }
         for (i, r) in v.root_results.iter().enumerate() {
             let cov = match &r.coverage {
                 RootCoverage::Complete => "complete",

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Regression tests for python/verify_proof.py."""
+import builtins
 import copy
 import hashlib
 import json
 import pathlib
 import sys
 import unittest
+from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -30,16 +32,36 @@ def recompute_digest(bundle: dict) -> None:
     bundle["n_events"] = len(bundle["events"])
 
 
+def has_ed25519_backend() -> bool:
+    try:
+        import cryptography.hazmat.primitives.asymmetric.ed25519  # noqa: F401
+        return True
+    except ImportError:
+        try:
+            import nacl.signing  # noqa: F401
+            return True
+        except ImportError:
+            return False
+
+
+HAS_ED25519 = has_ed25519_backend()
+
+
 class VerifyProofParityTests(unittest.TestCase):
     def test_golden_bundle_verifies_with_and_without_key(self) -> None:
         bundle, pk = load_golden()
-        code, report = vp.verify_bundle(bundle, pk)
-        self.assertEqual(code, 0, report)
-        self.assertEqual(report["verdict"], "verified")
-
         code_unsigned, report_unsigned = vp.verify_bundle(bundle, None)
         self.assertEqual(code_unsigned, 5, report_unsigned)
         self.assertEqual(report_unsigned["verdict"], "verified_unsigned")
+
+        code, report = vp.verify_bundle(bundle, pk)
+        if HAS_ED25519:
+            self.assertEqual(code, 0, report)
+            self.assertEqual(report["verdict"], "verified")
+        else:
+            self.assertEqual(code, 3, report)
+            self.assertEqual(report["verdict"], "signature_failed")
+            self.assertIn("UNSUPPORTED", report["root_results"][0]["signature"])
 
     def test_unattested_event_outside_every_window_never_verifies(self) -> None:
         bundle, pk = load_golden()
@@ -52,7 +74,7 @@ class VerifyProofParityTests(unittest.TestCase):
         bundle["events"].append(ev)
         recompute_digest(bundle)
 
-        code, report = vp.verify_bundle(bundle, pk)
+        code, report = vp.verify_bundle(bundle, pk if HAS_ED25519 else None)
         self.assertEqual(code, 10, report)
         self.assertEqual(report["verdict"], "unattested_events")
         self.assertIn("unattested", report["summary"])
@@ -63,7 +85,7 @@ class VerifyProofParityTests(unittest.TestCase):
     def test_event_count_coverage_enforced(self) -> None:
         bundle, pk = load_golden()
         bundle["roots"][0]["event_count"] = 99
-        code, report = vp.verify_bundle(bundle, pk)
+        code, report = vp.verify_bundle(bundle, pk if HAS_ED25519 else None)
         self.assertEqual(code, 4, report)
         self.assertEqual(report["verdict"], "incomplete")
         self.assertFalse(report["coverage_ok"])
@@ -142,6 +164,178 @@ class VerifyProofParityTests(unittest.TestCase):
         # Ensure JSON serialized without duplicate keys round-trips cleanly.
         text = GOLDEN_BUNDLE.read_text(encoding="utf-8")
         self.assertEqual(json.loads(text)["n_events"], vp.load_bundle_json(text)["n_events"])
+
+    def test_missing_ed25519_backend_fails_closed(self) -> None:
+        bundle, pk = load_golden()
+        real_import = builtins.__import__
+
+        def block_ed25519(name, *args, **kwargs):
+            if name.startswith("cryptography") or name.startswith("nacl"):
+                raise ImportError(f"blocked {name}")
+            return real_import(name, *args, **kwargs)
+
+        with mock.patch("builtins.__import__", side_effect=block_ed25519):
+            code, report = vp.verify_bundle(bundle, pk)
+            self.assertEqual(code, 3, report)
+            self.assertEqual(report["verdict"], "signature_failed")
+            self.assertFalse(report["signatures_ok"])
+            self.assertIn("UNSUPPORTED", report["root_results"][0]["signature"])
+
+            # Forged signature must also fail closed, never return 0.
+            forged = copy.deepcopy(bundle)
+            forged["roots"][0]["signature_hex"] = "aa" * 64
+            f_code, f_report = vp.verify_bundle(forged, pk)
+            self.assertEqual(f_code, 3, f_report)
+            self.assertEqual(f_report["verdict"], "signature_failed")
+
+            # Unsigned verification still returns 5.
+            u_code, u_report = vp.verify_bundle(bundle, None)
+            self.assertEqual(u_code, 5, u_report)
+            self.assertEqual(u_report["verdict"], "verified_unsigned")
+
+            # Missing Ed25519 backend must still return exit 3 even when all roots are truncated.
+            trunc = copy.deepcopy(bundle)
+            for r in trunc["roots"]:
+                r["event_count"] = 99
+            t_code, t_report = vp.verify_bundle(trunc, pk)
+            self.assertEqual(t_code, 3, t_report)
+            self.assertEqual(t_report["verdict"], "signature_failed")
+            self.assertFalse(t_report["signatures_ok"])
+
+    def test_dropping_legacy_anchor_fails_with_original_and_rewritten_range(self) -> None:
+        bundle, _ = load_golden()
+        bundle["sign_payload_scheme"] = vp.SIGN_PAYLOAD_SCHEME_CHAINED
+        bundle["roots"][0]["seal_seq"] = 1
+        bundle["roots"][0]["prev_root_hex"] = "ab" * 32  # points at dropped legacy anchor
+        bundle["roots"][1]["seal_seq"] = 2
+        bundle["roots"][1]["prev_root_hex"] = bundle["roots"][0]["root_hex"]
+
+        # Rewritten range starts at seq 1: prev_root_mismatch must still fire.
+        code, report = vp.verify_bundle(bundle, None)
+        self.assertEqual(code, 8, report)
+        self.assertEqual(report["verdict"], "chain_broken")
+        self.assertIn("prev_root_mismatch", {f["kind"] for f in report["chain_findings"]})
+
+        # Original wider range: both prev_root_mismatch and range_uncovered fire.
+        bundle["range"]["from"] = "2026-10-24T00:00:00.000000Z"
+        code2, report2 = vp.verify_bundle(bundle, None)
+        self.assertEqual(code2, 8, report2)
+        kinds2 = {f["kind"] for f in report2["chain_findings"]}
+        self.assertIn("prev_root_mismatch", kinds2)
+        self.assertIn("range_uncovered", kinds2)
+
+    def test_dropping_prefix_or_suffix_root_with_original_range_fails(self) -> None:
+        # Prefix omission: drop first root, keep original range.
+        bundle, pk = load_golden()
+        drop_id = bundle["roots"][0]["id"]
+        bundle["roots"] = bundle["roots"][1:]
+        bundle["events"] = [e for e in bundle["events"] if e.get("merkle_root_id") != drop_id]
+        recompute_digest(bundle)
+        code, report = vp.verify_bundle(bundle, pk)
+        self.assertEqual(code, 8, report)
+        self.assertEqual(report["verdict"], "chain_broken")
+        self.assertIn("range_uncovered", {f["kind"] for f in report["chain_findings"]})
+
+        # Suffix omission: drop last root, keep original range.
+        bundle2, pk2 = load_golden()
+        drop_last = bundle2["roots"][-1]["id"]
+        bundle2["roots"] = bundle2["roots"][:-1]
+        bundle2["events"] = [e for e in bundle2["events"] if e.get("merkle_root_id") != drop_last]
+        recompute_digest(bundle2)
+        code2, report2 = vp.verify_bundle(bundle2, pk2)
+        self.assertEqual(code2, 8, report2)
+        self.assertEqual(report2["verdict"], "chain_broken")
+        self.assertIn("range_uncovered", {f["kind"] for f in report2["chain_findings"]})
+
+    def test_missing_range_when_roots_exist_fails_closed(self) -> None:
+        bundle, pk = load_golden()
+        del bundle["range"]
+        with self.assertRaisesRegex(ValueError, "range"):
+            vp.verify_bundle(bundle, pk)
+
+        # Empty-roots bundle without `range` must also fail closed (matching Rust exit 1).
+        empty = copy.deepcopy(bundle)
+        empty["roots"] = []
+        empty["events"] = []
+        with self.assertRaisesRegex(ValueError, "range"):
+            vp.verify_bundle(empty, None)
+
+    def test_inverted_root_window_does_not_emit_bogus_range_uncovered(self) -> None:
+        bundle, _ = load_golden()
+        r0 = bundle["roots"][0]
+        r0["start"], r0["end"] = r0["end"], r0["start"]
+        code, report = vp.verify_bundle(bundle, None)
+        self.assertEqual(code, 2, report)
+        self.assertEqual(report["verdict"], "integrity_failed")
+        self.assertNotIn("range_uncovered", {f["kind"] for f in report["chain_findings"]})
+
+    def test_partial_slice_allowed_by_default_and_rejected_with_require_genesis(self) -> None:
+        bundle, _ = load_golden()
+        bundle["sign_payload_scheme"] = vp.SIGN_PAYLOAD_SCHEME_CHAINED
+        r0, r1 = bundle["roots"][0], bundle["roots"][1]
+        r0["seal_seq"] = 2
+        r0["prev_root_hex"] = "cd" * 32
+        r1["seal_seq"] = 3
+        r1["prev_root_hex"] = r0["root_hex"]
+
+        # Unsigned check (golden sigs are legacy-scheme) verifies chain cleanly by default.
+        code, report = vp.verify_bundle(bundle, None)
+        self.assertEqual(code, 5, report)
+        self.assertEqual(report["verdict"], "verified_unsigned")
+        self.assertEqual(report["chain_findings"], [])
+
+        # With require_genesis=True, starting at seq 2 is rejected as seq_gap.
+        code2, report2 = vp.verify_bundle(bundle, None, require_genesis=True)
+        self.assertEqual(code2, 8, report2)
+        self.assertEqual(report2["verdict"], "chain_broken")
+        self.assertTrue(
+            any(f["kind"] == "seq_gap" and f["expected"] == 1 and f["found"] == 2
+                for f in report2["chain_findings"])
+        )
+
+    def test_v3_serving_region_and_policy_version_mutation_fails(self) -> None:
+        # 1. Populated V3 fields: intact passes, isolated mutations fail.
+        bundle, _ = load_golden()
+        ev = bundle["events"][0]
+        ev["hash_version"] = 3
+        ev["serving_region"] = "us-west-2"
+        ev["policy_version"] = "pol-v42"
+        ev["event_hash_hex"] = vp.canonical_event_hash(ev, 3).hex()
+        leaves = [bytes.fromhex(e["event_hash_hex"]) for e in bundle["events"] if e["merkle_root_id"] == bundle["roots"][0]["id"]]
+        bundle["roots"][0]["root_hex"] = vp.merkle_root(leaves).hex()
+        recompute_digest(bundle)
+
+        code_ok, report_ok = vp.verify_bundle(bundle, None)
+        self.assertEqual(code_ok, 5, report_ok)
+        self.assertTrue(report_ok["integrity_ok"])
+
+        bad_region = copy.deepcopy(bundle)
+        bad_region["events"][0]["serving_region"] = "eu-central-1"
+        self.assertEqual(vp.verify_bundle(bad_region, None)[0], 2)
+
+        bad_policy = copy.deepcopy(bundle)
+        bad_policy["events"][0]["policy_version"] = "pol-v99"
+        self.assertEqual(vp.verify_bundle(bad_policy, None)[0], 2)
+
+        # 2. Null-sealed V3 event: isolated mutations fail.
+        null_b, _ = load_golden()
+        nev = null_b["events"][0]
+        nev["hash_version"] = 3
+        nev.pop("serving_region", None)
+        nev.pop("policy_version", None)
+        nev["event_hash_hex"] = vp.canonical_event_hash(nev, 3).hex()
+        nleaves = [bytes.fromhex(e["event_hash_hex"]) for e in null_b["events"] if e["merkle_root_id"] == null_b["roots"][0]["id"]]
+        null_b["roots"][0]["root_hex"] = vp.merkle_root(nleaves).hex()
+        recompute_digest(null_b)
+        self.assertEqual(vp.verify_bundle(null_b, None)[0], 5)
+
+        nr = copy.deepcopy(null_b)
+        nr["events"][0]["serving_region"] = "ap-southeast-1"
+        self.assertEqual(vp.verify_bundle(nr, None)[0], 2)
+
+        np = copy.deepcopy(null_b)
+        np["events"][0]["policy_version"] = "pol-tampered"
+        self.assertEqual(vp.verify_bundle(np, None)[0], 2)
 
 
 if __name__ == "__main__":
