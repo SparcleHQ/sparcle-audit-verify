@@ -337,6 +337,55 @@ class VerifyProofParityTests(unittest.TestCase):
         np["events"][0]["policy_version"] = "pol-tampered"
         self.assertEqual(vp.verify_bundle(np, None)[0], 2)
 
+    def test_weak_and_non_canonical_ed25519_pubkeys_rejected(self) -> None:
+        weak_keys = [
+            "01" + "00" * 31,  # order 1 (identity)
+            "ec" + "ff" * 30 + "7f",  # order 2
+            "00" * 32,  # order 4 (all-zero)
+            "00" * 31 + "80",  # order 4 (negative zero)
+            "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",  # order 8
+            "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",  # order 8
+            "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",  # order 8
+            "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",  # order 8
+            "ed" + "ff" * 30 + "7f",  # non-canonical y = 2^255 - 19
+            "ee" + "ff" * 30 + "7f",  # non-canonical y = 2^255 - 18
+        ]
+        for key_hex in weak_keys:
+            bundle, _ = load_golden()
+            code, report = vp.verify_bundle(bundle, bytes.fromhex(key_hex))
+            self.assertEqual(code, 3, (key_hex, report))
+            self.assertEqual(report["verdict"], "signature_failed", (key_hex, report))
+            self.assertFalse(report["signatures_ok"], key_hex)
+            self.assertIn("weak", report["root_results"][0]["signature"].lower(), key_hex)
+
+        # Even with truncated roots, a weak public key must fail closed with exit 3.
+        trunc, _ = load_golden()
+        for r in trunc["roots"]:
+            r["event_count"] = 99
+        code, report = vp.verify_bundle(trunc, b"\x00" * 32)
+        self.assertEqual(code, 3, report)
+        self.assertEqual(report["verdict"], "signature_failed")
+        self.assertFalse(report["signatures_ok"])
+        self.assertIn("weak", report["root_results"][0]["signature"].lower())
+
+    def test_missing_or_empty_sha256_of_event_hashes_fails_closed(self) -> None:
+        # Completely omitted field.
+        missing, _ = load_golden()
+        del missing["sha256_of_event_hashes"]
+        code, report = vp.verify_bundle(missing, None)
+        self.assertEqual(code, 9, report)
+        self.assertEqual(report["verdict"], "bundle_digest_mismatch")
+        self.assertFalse(report["bundle_digest_ok"])
+
+        # Null, empty string, and non-string values.
+        for bad_val in (None, "", 12345):
+            bundle, _ = load_golden()
+            bundle["sha256_of_event_hashes"] = bad_val
+            code, report = vp.verify_bundle(bundle, None)
+            self.assertEqual(code, 9, (bad_val, report))
+            self.assertEqual(report["verdict"], "bundle_digest_mismatch", (bad_val, report))
+            self.assertFalse(report["bundle_digest_ok"], bad_val)
+
 
 if __name__ == "__main__":
     unittest.main()

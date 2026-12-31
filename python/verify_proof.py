@@ -188,7 +188,33 @@ def parse_root_link(root: dict) -> tuple[tuple[bytes, int] | None, str | None]:
     return (prev_bytes, seq), None
 
 
+_ED25519_FIELD_PRIME = (1 << 255) - 19
+_ED25519_SMALL_ORDER_POINTS = frozenset({
+    # All 8 canonical Ed25519 torsion points (orders 1, 2, 4, 8):
+    bytes.fromhex("0100000000000000000000000000000000000000000000000000000000000000"),
+    bytes.fromhex("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+    bytes.fromhex("0000000000000000000000000000000000000000000000000000000000000000"),
+    bytes.fromhex("0000000000000000000000000000000000000000000000000000000000000080"),
+    bytes.fromhex("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"),
+    bytes.fromhex("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85"),
+    bytes.fromhex("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"),
+    bytes.fromhex("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa"),
+})
+
+
+def is_weak_ed25519_pubkey(pubkey_bytes: bytes) -> bool:
+    """Return True if pubkey_bytes is malformed, non-canonical, or small-order."""
+    if len(pubkey_bytes) != 32:
+        return True
+    y = int.from_bytes(pubkey_bytes, "little") & ((1 << 255) - 1)
+    if y >= _ED25519_FIELD_PRIME:
+        return True
+    return pubkey_bytes in _ED25519_SMALL_ORDER_POINTS
+
+
 def verify_ed25519(pubkey_bytes: bytes, sig_bytes: bytes, msg: bytes) -> str:
+    if is_weak_ed25519_pubkey(pubkey_bytes):
+        return "UNSUPPORTED (Ed25519 verifying key is weak or non-canonical)"
     try:
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
         Ed25519PublicKey.from_public_bytes(pubkey_bytes).verify(sig_bytes, msg)
@@ -232,9 +258,12 @@ def verify_bundle(
             "summary": f"unsupported hash domain version(s): {unsupported_versions}",
         }
 
-    # 2. Bundle digest over carried hashes.
-    digest_ok = True
-    if "sha256_of_event_hashes" in bundle:
+    # 2. Bundle digest over carried hashes (required; missing or wrong fails closed).
+    expected_digest = bundle.get("sha256_of_event_hashes")
+    if not isinstance(expected_digest, str) or not expected_digest:
+        digest_ok = False
+    else:
+        digest_ok = True
         try:
             raw_parts = []
             for e in events:
@@ -244,7 +273,7 @@ def verify_bundle(
                     break
                 raw_parts.append(b)
             if digest_ok:
-                digest_ok = hashlib.sha256(b"".join(raw_parts)).hexdigest() == bundle["sha256_of_event_hashes"]
+                digest_ok = hashlib.sha256(b"".join(raw_parts)).hexdigest() == expected_digest
         except (KeyError, TypeError, ValueError):
             digest_ok = False
 
@@ -372,6 +401,7 @@ def verify_bundle(
             if pk is not None and (
                 conclusive
                 or sig_status.startswith("UNSUPPORTED (no Ed25519 library installed")
+                or sig_status.startswith("UNSUPPORTED (Ed25519 verifying key is weak")
             ):
                 conclusive_sig_failed = True
 
