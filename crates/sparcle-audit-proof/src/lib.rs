@@ -965,6 +965,13 @@ pub fn verify_bundle_with_options(
             }
         }
 
+        let carried_root: Option<[u8; 32]> = hex::decode(&root.root_hex)
+            .ok()
+            .and_then(|b| b.try_into().ok());
+        if carried_root.is_none() {
+            integrity_ok = false;
+        }
+
         let signature = match public_key {
             None => SignatureCheck::NotChecked,
             Some(_) if !scheme_ok => SignatureCheck::Unsupported(format!(
@@ -985,29 +992,27 @@ pub fn verify_bundle_with_options(
                 // signature cannot be checked against a payload that has no
                 // well-defined bytes.
                 Err(e) => SignatureCheck::Unsupported(e),
-                Ok(link) => {
-                    // A root whose leaves could not all be checked still has a
-                    // signature that can be: over its CARRIED root value,
-                    // independent of leaf re-derivation, so a forged root is
-                    // still caught.
-                    let signed_root: Vec<u8> = if unchecked_root && !merkle_ok {
-                        hex::decode(&root.root_hex).unwrap_or_default()
-                    } else {
-                        derived.to_vec()
-                    };
-                    verify_root_signature(
+                Ok(link) => match carried_root {
+                    // Always verify the signature over the root's CARRIED
+                    // `root_hex`, independent of leaf re-derivation and
+                    // unsigned `event_count` coverage, so bumping `event_count`
+                    // cannot downgrade a forged root from `SignatureFailed` to
+                    // `Incomplete`.
+                    Some(root_bytes) => verify_root_signature(
                         pk,
-                        &root_sign_payload(&signed_root, root.start, root.end, link.as_ref()),
+                        &root_sign_payload(&root_bytes, root.start, root.end, link.as_ref()),
                         &root.signature_hex,
-                    )
-                }
+                    ),
+                    None => SignatureCheck::Unsupported("root_hex is not 32 bytes of hex".into()),
+                },
             },
         };
         if signature != SignatureCheck::Valid {
             signatures_ok = false;
-            // A truncated root cannot re-derive, so its signature cannot check
-            // either; only a root the export fully covers can prove a forgery.
-            if public_key.is_some() && coverage.merkle_result_is_conclusive() {
+            // The signature is verified over the carried `root_hex`
+            // independently of leaf coverage (unsigned `event_count`), so any
+            // non-valid signature under a supplied public key is conclusive.
+            if public_key.is_some() {
                 conclusive_signature_failed = true;
             }
         }
@@ -1198,24 +1203,36 @@ fn chain_findings_with_options(
         }
     }
 
-    // The carried sealed roots must cover the bundle's declared range.
-    // Checked BEFORE the `chained.is_empty()` early return so legacy-only
-    // bundles (and legacy+chained bundles stripped of their chained roots)
-    // cannot silently drop boundary roots while keeping the wider range.
-    // Guarded on every root having `start <= end` so an inverted root is
-    // reported via `integrity_ok = false` rather than a bogus window.
+    // The carried sealed roots must contiguously cover the bundle's declared
+    // range. Checked BEFORE the `chained.is_empty()` early return so
+    // legacy-only bundles (and legacy+chained bundles stripped of their chained
+    // roots) cannot silently drop boundary or interior roots while keeping the
+    // wider range. Guarded on every root having `start <= end` so an inverted
+    // root is reported via `integrity_ok = false` rather than a bogus window.
     if !bundle.roots.is_empty()
         && bundle.range.from <= bundle.range.to
         && bundle.roots.iter().all(|r| r.start <= r.end)
     {
-        let covered_from = bundle.roots.iter().map(|r| r.start).min().unwrap();
-        let covered_to = bundle.roots.iter().map(|r| r.end).max().unwrap();
-        if covered_from > bundle.range.from || covered_to < bundle.range.to {
+        let mut windows: Vec<(DateTime<Utc>, DateTime<Utc>)> =
+            bundle.roots.iter().map(|r| (r.start, r.end)).collect();
+        windows.sort_unstable_by_key(|&(start, end)| (start, end));
+        let (covered_from, mut covered_end) = windows[0];
+        let mut has_gap = false;
+        for &(start, end) in &windows[1..] {
+            if start > covered_end {
+                has_gap = true;
+                break;
+            }
+            if end > covered_end {
+                covered_end = end;
+            }
+        }
+        if has_gap || covered_from > bundle.range.from || covered_end < bundle.range.to {
             out.push(ChainFinding::RangeUncovered {
                 range_from: bundle.range.from,
                 range_to: bundle.range.to,
                 covered_from,
-                covered_to,
+                covered_to: covered_end,
             });
         }
     }
@@ -1471,8 +1488,15 @@ fn build_summary(
             parts.push("signatures NOT checked (no public key supplied)".to_string());
         }
         ProofVerdict::SignatureFailed => {
-            parts.push("events re-derive to every sealed Merkle root (integrity OK)".to_string());
-            parts.push("but at least one signature did NOT verify".to_string());
+            if root_results.iter().all(|r| r.merkle_ok) {
+                parts.push("events re-derive to every sealed Merkle root (integrity OK)".to_string());
+                parts.push("but at least one signature did NOT verify".to_string());
+            } else {
+                parts.push(
+                    "at least one sealed root signature did NOT verify over its carried root hash"
+                        .to_string(),
+                );
+            }
         }
         ProofVerdict::ChainBroken => {
             parts.push("the sealed roots do NOT form an unbroken chain covering the declared range: a root is missing, out of sequence, or an event points at a root that is not there (CHAIN BROKEN)".to_string());
@@ -1758,23 +1782,20 @@ mod tests {
         assert!(!v.summary.contains("late arrival"), "{}", v.summary);
     }
 
-    /// Turning auditing OFF must not make the chain unverifiable.
+    /// An unsealed gap between legacy roots fails closed as `RangeUncovered`.
     ///
-    /// This is the invariant the `audit.enabled` gate in
-    /// `governance::record_with` depends on: while auditing is off no events
-    /// are written, `seal_last_24h` refuses to sign an empty window
-    /// (`EMPTY_RANGE_ERR`), and the next window resumes at the previous root's
-    /// `end_at`. So a disabled period appears as a time gap between roots — NOT
-    /// as a broken link, because roots are independent Merkle commitments over
-    /// their own window with no cross-window hash chaining. A verifier must
-    /// therefore accept it: coverage is `event_count == events present in that
-    /// window`, which a quiet period satisfies trivially.
+    /// Legacy roots carry no `seal_seq` or `prev_root_hex`, so an offline
+    /// verifier cannot distinguish a disabled-auditing period from a deleted
+    /// interior legacy root without out-of-band proof. Consequently, contiguous
+    /// coverage enforcement reports `ProofVerdict::ChainBroken` with
+    /// `ChainFinding::RangeUncovered` while keeping `integrity_ok`,
+    /// `coverage_ok`, and `signatures_ok` true.
     ///
-    /// If this test ever fails, the gate is unsafe and must be reconsidered
-    /// before the config check — an unverifiable audit log is worse than one
-    /// that records more than the admin asked for.
+    /// Operational note: legacy exports that span a period where `audit.enabled`
+    /// was turned off must be narrowed to the active sealed sub-ranges or
+    /// accompanied by out-of-band operator attestation covering the gap.
     #[test]
-    fn a_disabled_period_leaves_a_gap_that_still_verifies() {
+    fn a_disabled_period_gap_fails_closed_as_range_uncovered() {
         let signer = SigningKey::from_bytes(&[9u8; 32]);
 
         // Before: auditing on.
@@ -1842,11 +1863,15 @@ mod tests {
             v.summary
         );
         assert!(v.signatures_ok, "gap broke signatures: {}", v.summary);
-        assert!(
-            v.all_ok,
-            "a disabled period must not look like tampering: {}",
-            v.summary
-        );
+        // Offline verification cannot distinguish an unsealed disabled period
+        // from a deleted interior legacy root without out-of-band proof, so
+        // contiguous coverage enforcement fails closed as `RangeUncovered`.
+        assert_eq!(v.verdict, ProofVerdict::ChainBroken, "{}", v.summary);
+        assert!(!v.all_ok);
+        assert!(v
+            .chain_findings
+            .iter()
+            .any(|f| matches!(f, ChainFinding::RangeUncovered { .. })));
     }
 
     #[test]
@@ -2618,7 +2643,8 @@ mod tests {
     fn a_forged_root_is_caught_even_beside_an_unjudgeable_root() {
         let signer = SigningKey::from_bytes(&[7u8; 32]);
         let a = nano_legacy_part("A", 0, &signer, false);
-        let (mut b_root, b_events) = seal_root("B", &[ev(1_700_000_500, "b", "x")], t(500), t(600), None, &signer);
+        let (mut b_root, b_events) =
+            seal_root("B", &[ev(1_700_000_150, "b", "x")], t(100), t(200), None, &signer);
         b_root.signature_hex = hex::encode(SigningKey::from_bytes(&[8u8; 32]).sign(b"forged").to_bytes());
         let bundle = assemble(vec![a, (b_root, b_events)]);
         let v = verify_bundle_with_precision_cap(&bundle, Some(&signer.verifying_key().to_bytes()), 1);
@@ -2630,7 +2656,7 @@ mod tests {
         let signer = SigningKey::from_bytes(&[7u8; 32]);
         let bundle = assemble(vec![
             nano_legacy_part("A", 0, &signer, false),
-            nano_legacy_part("B", 500, &signer, true),
+            nano_legacy_part("B", 100, &signer, true),
         ]);
         // Cap 2 over two roots: one check each. A runs out (unjudgeable), but
         // B's checked row is not the precision loss: conclusive.
@@ -2642,7 +2668,7 @@ mod tests {
     fn many_tiny_legacy_roots_cannot_exceed_the_total_check_cap() {
         let signer = SigningKey::from_bytes(&[7u8; 32]);
         let parts: Vec<_> = (0..5000)
-            .map(|i| nano_legacy_part(&format!("R{i}"), i * 1000, &signer, false))
+            .map(|i| nano_legacy_part(&format!("R{i}"), i * 100, &signer, false))
             .collect();
         let bundle = assemble(parts);
         let cap = 2000;
@@ -3316,5 +3342,123 @@ mod tests {
             .chain_findings
             .iter()
             .any(|f| matches!(f, ChainFinding::RangeUncovered { .. })));
+    }
+
+    #[test]
+    fn deleted_interior_legacy_root_fails_range_uncovered() {
+        let signer = SigningKey::from_bytes(&[5u8; 32]);
+        let pk = signer.verifying_key().to_bytes();
+        let r1 = seal_root("leg-1", &[ev(1_700_000_010, "a", "x")], t(0), t(100), None, &signer);
+        let r2 = seal_root("leg-2", &[ev(1_700_000_110, "b", "y")], t(100), t(200), None, &signer);
+        let r3 = seal_root("leg-3", &[ev(1_700_000_210, "c", "z")], t(200), t(300), None, &signer);
+
+        // Baseline: all three contiguous legacy roots verify.
+        let full = assemble(vec![r1, r2, r3]);
+        let ok = verify_bundle(&full, Some(&pk));
+        assert_eq!(ok.verdict, ProofVerdict::Verified, "{}", ok.summary);
+        assert!(ok.all_ok);
+
+        // Delete the interior root (leg-2) and its events, recompute digest, keep outer range.
+        let mut stripped = full;
+        let drop_id = stripped.roots.remove(1).id;
+        stripped
+            .events
+            .retain(|e| e.merkle_root_id.as_deref() != Some(drop_id.as_str()));
+        stripped.n_events = stripped.events.len() as u64;
+        let mut digest = Sha256::new();
+        for e in &stripped.events {
+            digest.update(hex::decode(&e.event_hash_hex).unwrap());
+        }
+        stripped.sha256_of_event_hashes = hex::encode(digest.finalize());
+
+        let v = verify_bundle(&stripped, Some(&pk));
+        assert_eq!(v.verdict, ProofVerdict::ChainBroken, "{}", v.summary);
+        assert!(v.verdict.alleges_tampering());
+        assert!(!v.all_ok);
+        assert!(v.chain_findings.iter().any(|f| matches!(
+            f,
+            ChainFinding::RangeUncovered {
+                covered_from,
+                covered_to,
+                ..
+            } if *covered_from == t(0) && *covered_to == t(100)
+        )));
+    }
+
+    #[test]
+    fn forged_root_signature_with_bumped_event_count_stays_signature_failed() {
+        let signer = SigningKey::from_bytes(&[7u8; 32]);
+        let forger = SigningKey::from_bytes(&[8u8; 32]);
+        let pk = signer.verifying_key().to_bytes();
+        let (events, start, end) = fixtures();
+
+        // 1. Forged signature + bumped unsigned event_count must stay SignatureFailed.
+        let mut forged = build_signed_bundle(&events, start, end, &signer);
+        forged.roots[0].event_count += 5;
+        forged.roots[0].signature_hex = hex::encode(forger.sign(b"forged").to_bytes());
+        let v = verify_bundle(&forged, Some(&pk));
+        assert!(!v.coverage_ok);
+        assert!(!v.signatures_ok);
+        assert_eq!(v.verdict, ProofVerdict::SignatureFailed, "{}", v.summary);
+        assert!(matches!(
+            v.root_results[0].signature,
+            SignatureCheck::Invalid(_)
+        ));
+        assert!(!v.all_ok);
+
+        // 2. Replaced root_hex + forged signature + bumped event_count must stay SignatureFailed.
+        let mut replaced_root = build_signed_bundle(&events, start, end, &signer);
+        replaced_root.roots[0].event_count += 5;
+        replaced_root.roots[0].root_hex = hex::encode([0x42u8; 32]);
+        let fake_payload =
+            root_sign_payload(&[0x42u8; 32], start, end, None);
+        replaced_root.roots[0].signature_hex =
+            hex::encode(forger.sign(&fake_payload).to_bytes());
+        let v_replaced = verify_bundle(&replaced_root, Some(&pk));
+        assert!(!v_replaced.coverage_ok);
+        assert!(!v_replaced.signatures_ok);
+        assert_eq!(
+            v_replaced.verdict,
+            ProofVerdict::SignatureFailed,
+            "{}",
+            v_replaced.summary
+        );
+
+        // 3. Weak public key + bumped event_count must stay SignatureFailed.
+        let mut truncated = build_signed_bundle(&events, start, end, &signer);
+        truncated.roots[0].event_count += 5;
+        let weak_pk = [0u8; 32];
+        let v_weak = verify_bundle(&truncated, Some(&weak_pk));
+        assert!(!v_weak.coverage_ok);
+        assert!(!v_weak.signatures_ok);
+        assert_eq!(
+            v_weak.verdict,
+            ProofVerdict::SignatureFailed,
+            "{}",
+            v_weak.summary
+        );
+
+        // 4. Malformed root_hex + bumped event_count must fail closed as IntegrityFailed
+        // both with and without a public key supplied.
+        let mut bad_root_hex = build_signed_bundle(&events, start, end, &signer);
+        bad_root_hex.roots[0].event_count += 5;
+        bad_root_hex.roots[0].root_hex = "not-hex".into();
+        let v_bad_hex = verify_bundle(&bad_root_hex, Some(&pk));
+        assert!(!v_bad_hex.integrity_ok);
+        assert!(!v_bad_hex.signatures_ok);
+        assert_eq!(
+            v_bad_hex.verdict,
+            ProofVerdict::IntegrityFailed,
+            "{}",
+            v_bad_hex.summary
+        );
+        let v_bad_hex_unsigned = verify_bundle(&bad_root_hex, None);
+        assert!(!v_bad_hex_unsigned.integrity_ok);
+        assert_eq!(
+            v_bad_hex_unsigned.verdict,
+            ProofVerdict::IntegrityFailed,
+            "{}",
+            v_bad_hex_unsigned.summary
+        );
     }
 }
