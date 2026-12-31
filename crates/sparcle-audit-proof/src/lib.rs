@@ -3400,7 +3400,10 @@ mod tests {
         assert!(!v.coverage_ok);
         assert!(!v.signatures_ok);
         assert_eq!(v.verdict, ProofVerdict::SignatureFailed, "{}", v.summary);
-        assert!(v.verdict.alleges_tampering());
+        assert!(matches!(
+            v.root_results[0].signature,
+            SignatureCheck::Invalid(_)
+        ));
         assert!(!v.all_ok);
 
         // 2. Replaced root_hex + forged signature + bumped event_count must stay SignatureFailed.
