@@ -346,7 +346,7 @@ def verify_bundle(
 
         carried_root: bytes | None = None
         root_hex = r.get("root_hex")
-        if isinstance(root_hex, str):
+        if isinstance(root_hex, str) and len(root_hex) == 64:
             try:
                 decoded = bytes.fromhex(root_hex)
                 if len(decoded) == 32:

@@ -465,16 +465,18 @@ class VerifyProofParityTests(unittest.TestCase):
         self.assertTrue(report_t["integrity_ok"])
         self.assertTrue(report_t["signatures_ok"])
 
-        # 3. Malformed root_hex + bumped event_count must fail closed as exit 2
-        #    (integrity_failed) both with and without a public key.
-        for key in (pk, None):
-            bad, _ = load_golden()
-            bad["roots"][0]["event_count"] += 5
-            bad["roots"][0]["root_hex"] = "not-hex"
-            code_b, report_b = vp.verify_bundle(bad, key)
-            self.assertEqual(code_b, 2, (key is not None, report_b))
-            self.assertEqual(report_b["verdict"], "integrity_failed")
-            self.assertFalse(report_b["integrity_ok"])
+        # 3. Malformed root_hex (including whitespace, which bytes.fromhex ignores)
+        #    + bumped event_count must fail closed as exit 2 (integrity_failed)
+        #    both with and without a public key.
+        for bad_hex in ("not-hex", " " + "42" * 32, "42" * 16 + "\n" + "42" * 16):
+            for key in (pk, None):
+                bad, _ = load_golden()
+                bad["roots"][0]["event_count"] += 5
+                bad["roots"][0]["root_hex"] = bad_hex
+                code_b, report_b = vp.verify_bundle(bad, key)
+                self.assertEqual(code_b, 2, (bad_hex, key is not None, report_b))
+                self.assertEqual(report_b["verdict"], "integrity_failed")
+                self.assertFalse(report_b["integrity_ok"])
 
         # 4. Malformed signature_hex + bumped event_count fails closed as exit 3 without mock.
         bad_sig, pk_s = load_golden()
