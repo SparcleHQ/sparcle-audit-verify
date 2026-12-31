@@ -965,6 +965,13 @@ pub fn verify_bundle_with_options(
             }
         }
 
+        let carried_root: Option<[u8; 32]> = hex::decode(&root.root_hex)
+            .ok()
+            .and_then(|b| b.try_into().ok());
+        if carried_root.is_none() {
+            integrity_ok = false;
+        }
+
         let signature = match public_key {
             None => SignatureCheck::NotChecked,
             Some(_) if !scheme_ok => SignatureCheck::Unsupported(format!(
@@ -985,24 +992,19 @@ pub fn verify_bundle_with_options(
                 // signature cannot be checked against a payload that has no
                 // well-defined bytes.
                 Err(e) => SignatureCheck::Unsupported(e),
-                Ok(link) => {
+                Ok(link) => match carried_root {
                     // Always verify the signature over the root's CARRIED
                     // `root_hex`, independent of leaf re-derivation and
                     // unsigned `event_count` coverage, so bumping `event_count`
                     // cannot downgrade a forged root from `SignatureFailed` to
                     // `Incomplete`.
-                    match hex::decode(&root.root_hex) {
-                        Ok(carried_root) if carried_root.len() == 32 => verify_root_signature(
-                            pk,
-                            &root_sign_payload(&carried_root, root.start, root.end, link.as_ref()),
-                            &root.signature_hex,
-                        ),
-                        _ => {
-                            integrity_ok = false;
-                            SignatureCheck::Unsupported("root_hex is not 32 bytes of hex".into())
-                        }
-                    }
-                }
+                    Some(root_bytes) => verify_root_signature(
+                        pk,
+                        &root_sign_payload(&root_bytes, root.start, root.end, link.as_ref()),
+                        &root.signature_hex,
+                    ),
+                    None => SignatureCheck::Unsupported("root_hex is not 32 bytes of hex".into()),
+                },
             },
         };
         if signature != SignatureCheck::Valid {
@@ -1780,23 +1782,20 @@ mod tests {
         assert!(!v.summary.contains("late arrival"), "{}", v.summary);
     }
 
-    /// Turning auditing OFF must not make the chain unverifiable.
+    /// An unsealed gap between legacy roots fails closed as `RangeUncovered`.
     ///
-    /// This is the invariant the `audit.enabled` gate in
-    /// `governance::record_with` depends on: while auditing is off no events
-    /// are written, `seal_last_24h` refuses to sign an empty window
-    /// (`EMPTY_RANGE_ERR`), and the next window resumes at the previous root's
-    /// `end_at`. So a disabled period appears as a time gap between roots — NOT
-    /// as a broken link, because roots are independent Merkle commitments over
-    /// their own window with no cross-window hash chaining. A verifier must
-    /// therefore accept it: coverage is `event_count == events present in that
-    /// window`, which a quiet period satisfies trivially.
+    /// Legacy roots carry no `seal_seq` or `prev_root_hex`, so an offline
+    /// verifier cannot distinguish a disabled-auditing period from a deleted
+    /// interior legacy root without out-of-band proof. Consequently, contiguous
+    /// coverage enforcement reports `ProofVerdict::ChainBroken` with
+    /// `ChainFinding::RangeUncovered` while keeping `integrity_ok`,
+    /// `coverage_ok`, and `signatures_ok` true.
     ///
-    /// If this test ever fails, the gate is unsafe and must be reconsidered
-    /// before the config check — an unverifiable audit log is worse than one
-    /// that records more than the admin asked for.
+    /// Operational note: legacy exports that span a period where `audit.enabled`
+    /// was turned off must be narrowed to the active sealed sub-ranges or
+    /// accompanied by out-of-band operator attestation covering the gap.
     #[test]
-    fn a_disabled_period_leaves_a_gap_that_still_verifies() {
+    fn a_disabled_period_gap_fails_closed_as_range_uncovered() {
         let signer = SigningKey::from_bytes(&[9u8; 32]);
 
         // Before: auditing on.
@@ -3436,7 +3435,8 @@ mod tests {
             v_weak.summary
         );
 
-        // 4. Malformed root_hex + bumped event_count must fail closed as IntegrityFailed.
+        // 4. Malformed root_hex + bumped event_count must fail closed as IntegrityFailed
+        // both with and without a public key supplied.
         let mut bad_root_hex = build_signed_bundle(&events, start, end, &signer);
         bad_root_hex.roots[0].event_count += 5;
         bad_root_hex.roots[0].root_hex = "not-hex".into();
@@ -3448,6 +3448,14 @@ mod tests {
             ProofVerdict::IntegrityFailed,
             "{}",
             v_bad_hex.summary
+        );
+        let v_bad_hex_unsigned = verify_bundle(&bad_root_hex, None);
+        assert!(!v_bad_hex_unsigned.integrity_ok);
+        assert_eq!(
+            v_bad_hex_unsigned.verdict,
+            ProofVerdict::IntegrityFailed,
+            "{}",
+            v_bad_hex_unsigned.summary
         );
     }
 }

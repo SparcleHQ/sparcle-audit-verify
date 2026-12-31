@@ -340,7 +340,9 @@ class VerifyProofParityTests(unittest.TestCase):
     def test_weak_and_non_canonical_ed25519_pubkeys_rejected(self) -> None:
         weak_keys = [
             "01" + "00" * 31,  # order 1 (identity)
+            "01" + "00" * 30 + "80",  # order 1 (non-canonical sign=1 encoding of x=0)
             "ec" + "ff" * 30 + "7f",  # order 2
+            "ec" + "ff" * 31,  # order 2 (non-canonical sign=1 encoding of x=0)
             "00" * 32,  # order 4 (all-zero)
             "00" * 31 + "80",  # order 4 (negative zero)
             "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",  # order 8
@@ -385,6 +387,103 @@ class VerifyProofParityTests(unittest.TestCase):
             self.assertEqual(code, 9, (bad_val, report))
             self.assertEqual(report["verdict"], "bundle_digest_mismatch", (bad_val, report))
             self.assertFalse(report["bundle_digest_ok"], bad_val)
+
+    def test_deleted_interior_legacy_root_fails_range_uncovered(self) -> None:
+        base, _ = load_golden()
+        r_mid = copy.deepcopy(base["roots"][0])
+        r_mid["id"] = "mid-legacy-root"
+        r_mid["start"] = "2026-10-26T13:14:50.301364Z"
+        r_mid["end"] = "2026-10-26T13:14:51.301364Z"
+        mid_ev = copy.deepcopy(base["events"][0])
+        mid_ev["at"] = "2026-10-26T13:14:50.500000Z"
+        mid_ev["action"] = "middle"
+        mid_ev["merkle_root_id"] = r_mid["id"]
+        mid_ev["event_hash_hex"] = vp.canonical_event_hash(mid_ev, mid_ev["hash_version"]).hex()
+        r_mid["root_hex"] = vp.merkle_root([bytes.fromhex(mid_ev["event_hash_hex"])]).hex()
+        r_mid["event_count"] = 1
+
+        # Shift original root 2 forward to keep all 3 legacy roots contiguous.
+        base["roots"][1]["start"] = r_mid["end"]
+        base["roots"][1]["end"] = "2026-10-26T13:14:52.301364Z"
+        base["roots"].insert(1, r_mid)
+        base["events"].append(mid_ev)
+        base["range"]["to"] = base["roots"][2]["end"]
+        recompute_digest(base)
+
+        code_ok, report_ok = vp.verify_bundle(base, None)
+        self.assertEqual(code_ok, 5, report_ok)
+        self.assertEqual(report_ok["verdict"], "verified_unsigned")
+
+        # Delete the interior legacy root and its event while preserving outer range.
+        stripped = copy.deepcopy(base)
+        drop_id = stripped["roots"].pop(1)["id"]
+        stripped["events"] = [e for e in stripped["events"] if e.get("merkle_root_id") != drop_id]
+        recompute_digest(stripped)
+
+        code, report = vp.verify_bundle(stripped, None)
+        self.assertEqual(code, 8, report)
+        self.assertEqual(report["verdict"], "chain_broken")
+        self.assertTrue(
+            any(
+                f["kind"] == "range_uncovered"
+                and f["covered_from"] == stripped["roots"][0]["start"]
+                and f["covered_to"] == stripped["roots"][0]["end"]
+                for f in report["chain_findings"]
+            ),
+            report["chain_findings"],
+        )
+
+    def test_carried_root_hex_verified_and_malformed_fails_closed(self) -> None:
+        # 1. Forged signature + bumped event_count must stay exit 3 (signature_failed),
+        #    and verify_ed25519 must receive the carried root_hex bytes (not derived).
+        bundle, pk = load_golden()
+        bundle["roots"][0]["event_count"] += 5
+        bundle["roots"][0]["root_hex"] = "42" * 32
+        seen_msgs: list[bytes] = []
+
+        def fake_invalid(_pk: bytes, _sig: bytes, msg: bytes) -> str:
+            seen_msgs.append(msg)
+            return "INVALID (forged)"
+
+        with mock.patch.object(vp, "verify_ed25519", side_effect=fake_invalid):
+            code, report = vp.verify_bundle(bundle, pk)
+        self.assertEqual(code, 3, report)
+        self.assertEqual(report["verdict"], "signature_failed")
+        self.assertFalse(report["coverage_ok"])
+        self.assertFalse(report["signatures_ok"])
+        self.assertTrue(seen_msgs[0].startswith(bytes.fromhex("42" * 32)))
+
+        # 2. Genuinely truncated export whose carried root_hex passes signature verification
+        #    must still report exit 4 (incomplete).
+        trunc, pk_t = load_golden()
+        trunc["events"].pop()
+        recompute_digest(trunc)
+        with mock.patch.object(vp, "verify_ed25519", return_value="VALID"):
+            code_t, report_t = vp.verify_bundle(trunc, pk_t)
+        self.assertEqual(code_t, 4, report_t)
+        self.assertEqual(report_t["verdict"], "incomplete")
+        self.assertTrue(report_t["integrity_ok"])
+        self.assertTrue(report_t["signatures_ok"])
+
+        # 3. Malformed root_hex + bumped event_count must fail closed as exit 2
+        #    (integrity_failed) both with and without a public key.
+        for key in (pk, None):
+            bad, _ = load_golden()
+            bad["roots"][0]["event_count"] += 5
+            bad["roots"][0]["root_hex"] = "not-hex"
+            code_b, report_b = vp.verify_bundle(bad, key)
+            self.assertEqual(code_b, 2, (key is not None, report_b))
+            self.assertEqual(report_b["verdict"], "integrity_failed")
+            self.assertFalse(report_b["integrity_ok"])
+
+        # 4. Malformed signature_hex + bumped event_count fails closed as exit 3 without mock.
+        bad_sig, pk_s = load_golden()
+        bad_sig["roots"][0]["event_count"] += 5
+        bad_sig["roots"][0]["signature_hex"] = "zz"
+        code_s, report_s = vp.verify_bundle(bad_sig, pk_s)
+        self.assertEqual(code_s, 3, report_s)
+        self.assertEqual(report_s["verdict"], "signature_failed")
+        self.assertFalse(report_s["signatures_ok"])
 
 
 if __name__ == "__main__":

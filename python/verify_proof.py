@@ -209,7 +209,9 @@ def is_weak_ed25519_pubkey(pubkey_bytes: bytes) -> bool:
     y = int.from_bytes(pubkey_bytes, "little") & ((1 << 255) - 1)
     if y >= _ED25519_FIELD_PRIME:
         return True
-    return pubkey_bytes in _ED25519_SMALL_ORDER_POINTS
+    # Mask the sign bit so non-canonical sign=1 encodings of x=0 torsion points are rejected too.
+    canonical = pubkey_bytes[:31] + bytes([pubkey_bytes[31] & 0x7F])
+    return canonical in _ED25519_SMALL_ORDER_POINTS
 
 
 def verify_ed25519(pubkey_bytes: bytes, sig_bytes: bytes, msg: bytes) -> str:
@@ -296,11 +298,8 @@ def verify_bundle(
     root_results: list[dict] = []
 
     root_windows: list[tuple[dict, int, int, tuple[bytes, int] | None]] = []
+    windows_ns: list[tuple[int, int, str, str]] = []
     root_ids = {r.get("id") for r in roots if r.get("id")}
-    covered_from_ns: int | None = None
-    covered_from_str = ""
-    covered_to_ns: int | None = None
-    covered_to_str = ""
     all_roots_ordered = True
 
     for r in roots:
@@ -308,12 +307,7 @@ def verify_bundle(
         end_us, end_ns = to_unix_micros_and_nanos(r["end"])
         start_ns_total = to_unix_nanos(r["start"])
         end_ns_total = to_unix_nanos(r["end"])
-        if covered_from_ns is None or start_ns_total < covered_from_ns:
-            covered_from_ns = start_ns_total
-            covered_from_str = r["start"]
-        if covered_to_ns is None or end_ns_total > covered_to_ns:
-            covered_to_ns = end_ns_total
-            covered_to_str = r["end"]
+        windows_ns.append((start_ns_total, end_ns_total, r["start"], r["end"]))
         if start_ns_total > end_ns_total:
             integrity_ok = False
             all_roots_ordered = False
@@ -350,6 +344,18 @@ def verify_bundle(
         derived = merkle_root(subset_leaves).hex()
         merkle_ok = derived == r.get("root_hex")
 
+        carried_root: bytes | None = None
+        root_hex = r.get("root_hex")
+        if isinstance(root_hex, str):
+            try:
+                decoded = bytes.fromhex(root_hex)
+                if len(decoded) == 32:
+                    carried_root = decoded
+            except ValueError:
+                pass
+        if carried_root is None:
+            integrity_ok = False
+
         claimed = r.get("event_count", 0)
         if not isinstance(claimed, int) or isinstance(claimed, bool) or claimed <= 0:
             coverage = "unknown"
@@ -380,6 +386,8 @@ def verify_bundle(
             sig_status = "UNSUPPORTED (root is missing signing key id)"
         elif link_err is not None:
             sig_status = f"UNSUPPORTED ({link_err})"
+        elif carried_root is None:
+            sig_status = "UNSUPPORTED (root_hex is not 32 bytes of hex)"
         else:
             try:
                 if "signature_hex" in r:
@@ -391,18 +399,16 @@ def verify_bundle(
                 if len(sig_bytes) != 64 or len(pk) != 32:
                     sig_status = "UNSUPPORTED (Ed25519 requires 32-byte key and 64-byte signature)"
                 else:
-                    payload = root_sign_payload(bytes.fromhex(derived), start_us, end_us, link)
+                    # Always verify over the carried root_hex, independent of
+                    # leaf re-derivation and unsigned event_count coverage.
+                    payload = root_sign_payload(carried_root, start_us, end_us, link)
                     sig_status = verify_ed25519(pk, sig_bytes, payload)
             except Exception as exc:
                 sig_status = f"INVALID ({exc})"
 
         if sig_status != "VALID":
             signatures_ok = False
-            if pk is not None and (
-                conclusive
-                or sig_status.startswith("UNSUPPORTED (no Ed25519 library installed")
-                or sig_status.startswith("UNSUPPORTED (Ed25519 verifying key is weak")
-            ):
+            if pk is not None:
                 conclusive_sig_failed = True
 
         root_results.append({
@@ -442,22 +448,26 @@ def verify_bundle(
             elif roots and not in_any_window:
                 chain_findings.append({"kind": "unsealed_outside_sealed_range", "index": idx})
 
-    # 6. Range coverage + chained root sequence, prev_root, window gaps/overlaps, and legacy cutoff.
-    if (
-        roots
-        and all_roots_ordered
-        and range_from_ns <= range_to_ns
-        and covered_from_ns is not None
-        and covered_to_ns is not None
-        and (covered_from_ns > range_from_ns or covered_to_ns < range_to_ns)
-    ):
-        chain_findings.append({
-            "kind": "range_uncovered",
-            "range_from": bundle_range["from"],
-            "range_to": bundle_range["to"],
-            "covered_from": covered_from_str,
-            "covered_to": covered_to_str,
-        })
+    # 6. Contiguous range coverage + chained root sequence, prev_root, window gaps/overlaps, and legacy cutoff.
+    if roots and all_roots_ordered and range_from_ns <= range_to_ns:
+        windows_ns.sort(key=lambda w: (w[0], w[1]))
+        covered_from_ns, covered_end_ns, covered_from_str, covered_to_str = windows_ns[0]
+        has_gap = False
+        for w_start_ns, w_end_ns, _, w_end_str in windows_ns[1:]:
+            if w_start_ns > covered_end_ns:
+                has_gap = True
+                break
+            if w_end_ns > covered_end_ns:
+                covered_end_ns = w_end_ns
+                covered_to_str = w_end_str
+        if has_gap or covered_from_ns > range_from_ns or covered_end_ns < range_to_ns:
+            chain_findings.append({
+                "kind": "range_uncovered",
+                "range_from": bundle_range["from"],
+                "range_to": bundle_range["to"],
+                "covered_from": covered_from_str,
+                "covered_to": covered_to_str,
+            })
 
     legacy = [(r, s, e) for r, s, e, l in root_windows if l is None and parse_root_link(r)[1] is None]
     chained = [(r, s, e, l) for r, s, e, l in root_windows if l is not None]
