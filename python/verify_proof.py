@@ -512,12 +512,9 @@ def verify_bundle(
         anchor = None
         if first_seq == 1 and first_prev != b"\x00" * 32:
             for lr, ls, le in legacy:
-                try:
-                    if bytes.fromhex(lr.get("root_hex", "")) == first_prev:
-                        anchor = (lr, ls, le)
-                        break
-                except ValueError:
-                    pass
+                if decode_strict_hex(lr.get("root_hex"), 32) == first_prev:
+                    anchor = (lr, ls, le)
+                    break
         legacy_cutoff = anchor[2] if anchor is not None else first_s
         for lr, ls, le in legacy:
             if le > legacy_cutoff:
@@ -542,10 +539,7 @@ def verify_bundle(
                 elif seq != pseq + 1:
                     chain_findings.append({"kind": "seq_gap", "expected": pseq + 1, "found": seq})
                 else:
-                    try:
-                        expected_prev = bytes.fromhex(pr.get("root_hex", ""))
-                    except ValueError:
-                        expected_prev = None
+                    expected_prev = decode_strict_hex(pr.get("root_hex"), 32)
                     if expected_prev != prev_bytes:
                         chain_findings.append({"kind": "prev_root_mismatch", "seal_seq": seq})
             if covered_to is not None and s > covered_to:
@@ -555,28 +549,27 @@ def verify_bundle(
 
     non_tampering = {"unsealed_in_sealed_range", "unsealed_outside_sealed_range"}
     chain_tampered = any(f["kind"] not in non_tampering for f in chain_findings)
-    leaves_total = sum(rr["leaves_used"] for rr in root_results)
     attested_event_count = sum(
         1 for e in events if isinstance(e.get("merkle_root_id"), str) and e.get("merkle_root_id") in root_ids
     )
     has_unattested_leaves = bool(roots) and attested_event_count < len(events)
 
-    if not roots and not chain_tampered:
-        code, verdict = 6, "unsealed"
-    elif not integrity_ok:
+    if not integrity_ok:
         code, verdict = 2, "integrity_failed"
     elif chain_tampered:
         code, verdict = 8, "chain_broken"
     elif conclusive_sig_failed:
         code, verdict = 3, "signature_failed"
-    elif not coverage_ok:
-        code, verdict = 4, "incomplete"
-    elif pk is not None and not signatures_ok:
-        code, verdict = 3, "signature_failed"
     elif not digest_ok:
         code, verdict = 9, "bundle_digest_mismatch"
     elif not envelope_ok or event_hash_mismatches > 0:
         code, verdict = 2, "integrity_failed"
+    elif not roots:
+        code, verdict = 6, "unsealed"
+    elif not coverage_ok:
+        code, verdict = 4, "incomplete"
+    elif pk is not None and not signatures_ok:
+        code, verdict = 3, "signature_failed"
     elif chain_findings:
         code, verdict = 10, "unattested_events"
     elif pk is None:
@@ -588,10 +581,12 @@ def verify_bundle(
     else:
         code, verdict = 0, "verified"
 
-    if leaves_total < len(events):
+    integrity_ok = integrity_ok and verdict != "integrity_failed"
+
+    if attested_event_count < len(events):
         summary = (
-            f"{len(events)} events ({leaves_total} attested across {len(roots)} sealed root(s), "
-            f"{len(events) - leaves_total} unattested): {verdict}"
+            f"{len(events)} events ({attested_event_count} attested across {len(roots)} sealed root(s), "
+            f"{len(events) - attested_event_count} unattested): {verdict}"
         )
     else:
         summary = f"{len(events)} events across {len(roots)} sealed root(s): {verdict}"
@@ -600,7 +595,7 @@ def verify_bundle(
         "verdict": verdict,
         "events_total": len(events),
         "event_hash_mismatches": event_hash_mismatches,
-        "leaves_attested": leaves_total,
+        "leaves_attested": attested_event_count,
         "roots_total": len(roots),
         "root_results": root_results,
         "chain_findings": chain_findings,

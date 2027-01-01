@@ -1081,9 +1081,6 @@ pub fn verify_bundle_with_options(
         // finding. Saying `IntegrityFailed` here would report a version skew
         // as an allegation that the log was altered.
         ProofVerdict::UnsupportedHashDomain
-    } else if bundle.roots.is_empty() && !chain_tampered {
-        // No roots and no event pointing at a missing one: nothing sealed yet.
-        ProofVerdict::Unsealed
     } else if !integrity_ok {
         // Conclusive mismatch outranks everything: a partial export does
         // not excuse a root that failed with full coverage.
@@ -1094,8 +1091,17 @@ pub fn verify_bundle_with_options(
         // Above Inconclusive, Incomplete and every unattested verdict: neither
         // a truncated nor an unjudgeable root may mask a forged root.
         ProofVerdict::SignatureFailed
-    } else if !bundle_digest_ok && inconclusive {
+    } else if !bundle_digest_ok {
         ProofVerdict::BundleDigestMismatch
+    } else if !envelope_ok || unexplained_event_hash_mismatches > 0 {
+        // Checked above Unsealed, Inconclusive, and Incomplete so bumping
+        // unsigned event_count or stripping roots cannot mask envelope drift
+        // or bogus carried event_hash_hex values. Kept below BundleDigestMismatch
+        // so carried_hash_mismatch keeps integrity_ok=true when digest fails.
+        ProofVerdict::IntegrityFailed
+    } else if bundle.roots.is_empty() {
+        // No roots and no event pointing at a missing one: nothing sealed yet.
+        ProofVerdict::Unsealed
     } else if inconclusive {
         // Only when nothing conclusive was found anywhere in the bundle.
         ProofVerdict::Inconclusive
@@ -1105,10 +1111,6 @@ pub fn verify_bundle_with_options(
         ProofVerdict::Incomplete
     } else if public_key.is_some() && !signatures_ok {
         ProofVerdict::SignatureFailed
-    } else if !bundle_digest_ok {
-        ProofVerdict::BundleDigestMismatch
-    } else if !envelope_ok || unexplained_event_hash_mismatches > 0 {
-        ProofVerdict::IntegrityFailed
     } else if !chain_findings.is_empty() {
         ProofVerdict::UnattestedEvents
     } else if public_key.is_none() {
@@ -1125,13 +1127,18 @@ pub fn verify_bundle_with_options(
     let summary = build_summary(
         bundle.events.len() as u64,
         bundle.roots.len() as u64,
+        attested_event_count,
         &mismatches,
         bundle_digest_ok,
+        integrity_ok,
+        envelope_ok,
+        unexplained_event_hash_mismatches,
         &verdict,
         &root_results,
         &unsupported_hash_versions,
         &chain_findings,
     );
+    let integrity_ok = integrity_ok && !matches!(verdict, ProofVerdict::IntegrityFailed);
 
     ProofVerification {
         events_total: bundle.events.len() as u64,
@@ -1468,8 +1475,12 @@ fn verify_root_signature(public_key: &[u8], payload: &[u8], signature_hex: &str)
 fn build_summary(
     n_events: u64,
     n_roots: u64,
+    attested_event_count: u64,
     mismatches: &[EventHashMismatch],
     bundle_digest_ok: bool,
+    merkle_integrity_ok: bool,
+    envelope_ok: bool,
+    unexplained_event_hash_mismatches: u64,
     verdict: &ProofVerdict,
     root_results: &[RootResult],
     unsupported_hash_versions: &[u32],
@@ -1492,11 +1503,10 @@ fn build_summary(
             "{n_events} events, 0 sealed roots: this window has not been sealed, so there is no signed proof yet. Seal the range first."
         );
     }
-    let leaves_total: u64 = root_results.iter().map(|r| r.leaves_used).sum();
-    let header = if leaves_total < n_events {
+    let header = if attested_event_count < n_events {
         format!(
-            "{n_events} events ({leaves_total} attested across {n_roots} sealed root(s), {} unattested)",
-            n_events - leaves_total
+            "{n_events} events ({attested_event_count} attested across {n_roots} sealed root(s), {} unattested)",
+            n_events - attested_event_count
         )
     } else {
         format!("{n_events} events across {n_roots} sealed root(s)")
@@ -1559,7 +1569,17 @@ fn build_summary(
             parts.push(msg.to_string());
         }
         ProofVerdict::IntegrityFailed => {
-            parts.push("Merkle re-derivation FAILED for a fully-covered root: the events do not match what was sealed (INTEGRITY FAILURE)".to_string());
+            if !merkle_integrity_ok {
+                parts.push("Merkle re-derivation FAILED for a fully-covered root: the events do not match what was sealed (INTEGRITY FAILURE)".to_string());
+            } else if !envelope_ok {
+                parts.push("bundle envelope or event sealed-flag metadata is inconsistent with the carried events/roots (INTEGRITY FAILURE)".to_string());
+            } else if unexplained_event_hash_mismatches > 0 {
+                parts.push(format!(
+                    "{unexplained_event_hash_mismatches} carried event_hash_hex value(s) do not match the recomputed canonical event hash (INTEGRITY FAILURE)"
+                ));
+            } else {
+                parts.push("integrity check FAILED (INTEGRITY FAILURE)".to_string());
+            }
         }
         ProofVerdict::Incomplete => {
             // Name the shortfall precisely — the operator's next action
@@ -3567,7 +3587,29 @@ mod tests {
         let mut sealed_without_root = build_signed_bundle(&events, start, end, &signer);
         sealed_without_root.events[0].merkle_root_id = None;
         let vs2 = verify_bundle(&sealed_without_root, Some(&pk));
-        assert_eq!(vs2.verdict, ProofVerdict::Incomplete, "{}", vs2.summary);
+        assert_eq!(vs2.verdict, ProofVerdict::IntegrityFailed, "{}", vs2.summary);
+        assert!(!vs2.integrity_ok);
         assert!(!vs2.all_ok);
+
+        // Bumping unsigned event_count must not downgrade envelope or event_hash_hex
+        // tampering from IntegrityFailed to Incomplete.
+        let mut bumped_ver = build_signed_bundle(&events, start, end, &signer);
+        bumped_ver.version = 99;
+        bumped_ver.roots[0].event_count += 1;
+        let vb = verify_bundle(&bumped_ver, Some(&pk));
+        assert_eq!(vb.verdict, ProofVerdict::IntegrityFailed, "{}", vb.summary);
+        assert!(!vb.integrity_ok);
+
+        let mut bumped_ev = build_signed_bundle(&events, start, end, &signer);
+        bumped_ev.roots[0].event_count += 1;
+        bumped_ev.events[0].event_hash_hex = hex::encode([0u8; 32]);
+        let mut d = Sha256::new();
+        for e in &bumped_ev.events {
+            d.update(hex::decode(&e.event_hash_hex).unwrap());
+        }
+        bumped_ev.sha256_of_event_hashes = hex::encode(d.finalize());
+        let vbe = verify_bundle(&bumped_ev, Some(&pk));
+        assert_eq!(vbe.verdict, ProofVerdict::IntegrityFailed, "{}", vbe.summary);
+        assert!(!vbe.integrity_ok);
     }
 }
