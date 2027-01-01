@@ -487,6 +487,127 @@ class VerifyProofParityTests(unittest.TestCase):
         self.assertEqual(report_s["verdict"], "signature_failed")
         self.assertFalse(report_s["signatures_ok"])
 
+    def test_0xplain_event_hash_duplicate_root_envelope_and_strict_hex_parity(self):
+        # 1. Bogus event_hash_hex with recomputed bundle digest fails as exit 2 (integrity_failed).
+        bad_ev, pk = load_golden()
+        bad_ev["events"][0]["event_hash_hex"] = "00" * 32
+        recompute_digest(bad_ev)
+        with mock.patch.object(vp, "verify_ed25519", return_value="VALID"):
+            code, report = vp.verify_bundle(bad_ev, pk)
+        self.assertEqual(code, 2, report)
+        self.assertEqual(report["verdict"], "integrity_failed")
+        self.assertEqual(report["event_hash_mismatches"], 1)
+
+        # 2. Duplicate legacy root.id fails as exit 8 (chain_broken / duplicate_root_id).
+        dup_root, pk_d = load_golden()
+        dup_root["roots"].append(dict(dup_root["roots"][0]))
+        with mock.patch.object(vp, "verify_ed25519", return_value="VALID"):
+            code_d, report_d = vp.verify_bundle(dup_root, pk_d)
+        self.assertEqual(code_d, 8, report_d)
+        self.assertEqual(report_d["verdict"], "chain_broken")
+        self.assertTrue(any(f["kind"] == "duplicate_root_id" for f in report_d["chain_findings"]))
+
+        # 3. Envelope version, n_events, and sealed flag mismatches fail closed as exit 2 (integrity_failed).
+        for label, mutate in [
+            ("version", lambda b: b.__setitem__("version", 99)),
+            ("version_bool", lambda b: b.__setitem__("version", True)),
+            ("n_events", lambda b: b.__setitem__("n_events", b["n_events"] + 1)),
+            ("n_events_bool", lambda b: b.__setitem__("n_events", True)),
+            ("sealed_false", lambda b: b["events"][0].__setitem__("sealed", False)),
+            ("sealed_no_root", lambda b: b["events"][0].__setitem__("merkle_root_id", None)),
+        ]:
+            bundle, pk_m = load_golden()
+            mutate(bundle)
+            with mock.patch.object(vp, "verify_ed25519", return_value="VALID"):
+                c, r = vp.verify_bundle(bundle, pk_m)
+            self.assertEqual(c, 2, (label, r))
+            self.assertEqual(r["verdict"], "integrity_failed", (label, r))
+            self.assertFalse(r["integrity_ok"], (label, r))
+
+        # 3b. Bumping unsigned event_count must not mask envelope drift or bad event_hash_hex.
+        bumped, pk_b = load_golden()
+        bumped["version"] = 99
+        bumped["roots"][0]["event_count"] += 1
+        with mock.patch.object(vp, "verify_ed25519", return_value="VALID"):
+            cb, rb = vp.verify_bundle(bumped, pk_b)
+        self.assertEqual(cb, 2, rb)
+        self.assertEqual(rb["verdict"], "integrity_failed")
+        self.assertFalse(rb["integrity_ok"])
+
+        # 3c. Duplicate root.id must not inflate leaves_attested when an event is unsealed.
+        dup_unsealed, pk_du = load_golden()
+        dup_unsealed["roots"].append(dict(dup_unsealed["roots"][0]))
+        dup_unsealed["events"][2]["merkle_root_id"] = None
+        with mock.patch.object(vp, "verify_ed25519", return_value="VALID"):
+            cdu, rdu = vp.verify_bundle(dup_unsealed, pk_du)
+        self.assertEqual(cdu, 8, rdu)
+        self.assertEqual(rdu["leaves_attested"], 2)
+        self.assertIn("1 unattested", rdu["summary"])
+
+        # 4. Strict hex rejects whitespace & uppercase in event_hash_hex / signature_hex / prev_root_hex / root_hex / pubkey file.
+        ws_ev, pk_w = load_golden()
+        ws_ev["events"][0]["event_hash_hex"] = " " + ws_ev["events"][0]["event_hash_hex"]
+        self.assertIsNone(vp.decode_strict_hex(ws_ev["events"][0]["event_hash_hex"], 32))
+        with mock.patch.object(vp, "verify_ed25519", return_value="VALID"):
+            c_ws_ev, r_ws_ev = vp.verify_bundle(ws_ev, pk_w)
+        self.assertEqual(c_ws_ev, 9, r_ws_ev)
+        self.assertFalse(r_ws_ev["bundle_digest_ok"])
+
+        upper_ev, pk_u = load_golden()
+        upper_ev["events"][0]["event_hash_hex"] = upper_ev["events"][0]["event_hash_hex"].upper()
+        recompute_digest(upper_ev)
+        with mock.patch.object(vp, "verify_ed25519", return_value="VALID"):
+            cu, ru = vp.verify_bundle(upper_ev, pk_u)
+        self.assertEqual(cu, 2, ru)
+        self.assertEqual(ru["event_hash_mismatches"], 1)
+
+        ws_sig, pk_ws = load_golden()
+        sig = ws_sig["roots"][0]["signature_hex"]
+        ws_sig["roots"][0]["signature_hex"] = sig[:10] + " " + sig[10:]
+        c_ws_sig, r_ws_sig = vp.verify_bundle(ws_sig, pk_ws)
+        self.assertEqual(c_ws_sig, 3, r_ws_sig)
+        self.assertIn("UNSUPPORTED", r_ws_sig["root_results"][0]["signature"])
+
+        # prev_root_hex whitespace + non-string root_hex in chained bundle do not crash or diverge.
+        chained, pk_ch = load_golden()
+        chained["sign_payload_scheme"] = vp.SIGN_PAYLOAD_SCHEME_CHAINED
+        chained["roots"][0]["seal_seq"] = 1
+        chained["roots"][0]["prev_root_hex"] = " " + "00" * 32
+        _, r_ch = vp.verify_bundle(chained, pk_ch)
+        self.assertTrue(any(f["kind"] == "malformed_link" for f in r_ch["chain_findings"]), r_ch)
+
+        null_root, pk_nr = load_golden()
+        null_root["sign_payload_scheme"] = vp.SIGN_PAYLOAD_SCHEME_CHAINED
+        null_root["roots"][0]["root_hex"] = None
+        null_root["roots"][1]["seal_seq"] = 1
+        null_root["roots"][1]["prev_root_hex"] = "11" * 32
+        c_nr, r_nr = vp.verify_bundle(null_root, pk_nr)
+        self.assertEqual(c_nr, 2, r_nr)
+
+        # CLI --pubkey-file rejects internal whitespace.
+        import tempfile, os, subprocess, sys
+        from pathlib import Path
+        with tempfile.NamedTemporaryFile("w", delete=False) as tf:
+            tf.write(("aa" * 16) + " " + ("aa" * 16))
+            bad_pk_path = tf.name
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve().parent / "verify_proof.py"), str(GOLDEN_BUNDLE), "--pubkey-file", bad_pk_path],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+        finally:
+            os.unlink(bad_pk_path)
+
+        # 5. signature int-array fallback is rejected (must use signature_hex like Rust).
+        arr_sig, pk_a = load_golden()
+        sig_bytes = bytes.fromhex(arr_sig["roots"][0].pop("signature_hex"))
+        arr_sig["roots"][0]["signature"] = list(sig_bytes)
+        c_arr, r_arr = vp.verify_bundle(arr_sig, pk_a)
+        self.assertEqual(c_arr, 3, r_arr)
+        self.assertIn("UNSUPPORTED", r_arr["root_results"][0]["signature"])
+
 
 if __name__ == "__main__":
     unittest.main()
