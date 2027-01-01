@@ -283,6 +283,8 @@ pub enum ChainFinding {
     /// A legacy (unchained) root ends after the chain started: legacy roots
     /// are accepted only before the first chained root.
     LegacyRootAfterChain { root_id: String },
+    /// Two roots in the bundle share the same non-empty `id`.
+    DuplicateRootId { root_id: String },
     /// The bundle's declared `range` extends outside the time window covered
     /// by the carried sealed roots (prefix or suffix root(s) omitted).
     RangeUncovered {
@@ -785,6 +787,7 @@ pub fn verify_bundle_with_options(
     let mut total_checks: usize = 0;
     let mut checked_failure_roots: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut precision_unchecked: u64 = 0;
+    let mut unexplained_event_hash_mismatches: u64 = 0;
     let mut unchecked_roots: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut inconclusive = false;
     let mut mismatches = Vec::new();
@@ -832,6 +835,7 @@ pub fn verify_bundle_with_options(
                         // Checked, and NOT the precision loss: a conclusive
                         // mismatch in this root, whatever else is unchecked.
                         checked_failure_roots.insert(root_id);
+                        unexplained_event_hash_mismatches += 1;
                     }
                 } else {
                     // Past the cap: FAIL CLOSED. The re-derived hash stays the
@@ -843,6 +847,8 @@ pub fn verify_bundle_with_options(
                         unchecked_roots.insert(id.clone());
                     }
                 }
+            } else {
+                unexplained_event_hash_mismatches += 1;
             }
             mismatches.push(EventHashMismatch {
                 index: i,
@@ -875,6 +881,19 @@ pub fn verify_bundle_with_options(
     let chained_scheme = bundle.sign_payload_scheme == SIGN_PAYLOAD_SCHEME_CHAINED;
     let scheme_ok = chained_scheme || bundle.sign_payload_scheme == SIGN_PAYLOAD_SCHEME;
     let mut root_results = Vec::with_capacity(bundle.roots.len());
+    let has_named_roots = !bundle.roots.is_empty() && bundle.roots.iter().all(|r| !r.id.is_empty());
+    let events_sealed_consistent = bundle.events.iter().all(|e| {
+        if e.merkle_root_id.is_some() && !e.sealed {
+            return false;
+        }
+        if e.sealed && e.merkle_root_id.is_none() && has_named_roots {
+            return false;
+        }
+        true
+    });
+    let envelope_ok = bundle.version == PROOF_BUNDLE_VERSION
+        && bundle.n_events == bundle.events.len() as u64
+        && events_sealed_consistent;
     let mut integrity_ok = bundle.range.from <= bundle.range.to;
     let mut coverage_ok = true;
     let mut signatures_ok = public_key.is_some() && !bundle.roots.is_empty();
@@ -1032,14 +1051,24 @@ pub fn verify_bundle_with_options(
     let (chain_findings, unattested_tolerated) =
         chain_findings_with_options(bundle, opts.require_genesis);
     let chain_tampered = chain_findings.iter().any(ChainFinding::alleges_tampering);
-    let leaves_total: u64 = root_results.iter().map(|r| r.leaves_used).sum();
     let events_total = bundle.events.len() as u64;
-    let has_unattested_leaves = !bundle.roots.is_empty() && leaves_total < events_total;
+    let attested_event_count = bundle
+        .events
+        .iter()
+        .filter(|e| {
+            e.merkle_root_id
+                .as_deref()
+                .is_some_and(|id| !id.is_empty() && bundle.roots.iter().any(|r| r.id == id))
+        })
+        .count() as u64;
+    let has_unattested_leaves = !bundle.roots.is_empty() && attested_event_count < events_total;
 
     let all_ok = integrity_ok
         && coverage_ok
         && signatures_ok
         && bundle_digest_ok
+        && envelope_ok
+        && unexplained_event_hash_mismatches == 0
         && chain_findings.is_empty()
         && unattested_tolerated == 0
         && !has_unattested_leaves
@@ -1078,6 +1107,8 @@ pub fn verify_bundle_with_options(
         ProofVerdict::SignatureFailed
     } else if !bundle_digest_ok {
         ProofVerdict::BundleDigestMismatch
+    } else if !envelope_ok || unexplained_event_hash_mismatches > 0 {
+        ProofVerdict::IntegrityFailed
     } else if !chain_findings.is_empty() {
         ProofVerdict::UnattestedEvents
     } else if public_key.is_none() {
@@ -1144,6 +1175,15 @@ fn chain_findings_with_options(
 ) -> (Vec<ChainFinding>, u64) {
     let mut out = Vec::new();
     let mut tolerated = 0u64;
+
+    // Every root must carry a unique non-empty id; duplicate ids across legacy
+    // or chained roots would inflate roots_total / leaves_used.
+    let mut seen_root_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for r in &bundle.roots {
+        if !r.id.is_empty() && !seen_root_ids.insert(r.id.as_str()) {
+            out.push(ChainFinding::DuplicateRootId { root_id: r.id.clone() });
+        }
+    }
 
     // Events vs roots.
     for (index, e) in bundle.events.iter().enumerate() {
@@ -3460,5 +3500,74 @@ mod tests {
             "{}",
             v_bad_hex_unsigned.summary
         );
+    }
+
+    #[test]
+    fn rejects_bogus_event_hash_hex_even_with_matching_bundle_digest() {
+        let signer = SigningKey::from_bytes(&[7u8; 32]);
+        let pk = signer.verifying_key().to_bytes();
+        let (events, start, end) = fixtures();
+        let mut bundle = build_signed_bundle(&events, start, end, &signer);
+        bundle.events[0].event_hash_hex = hex::encode([0u8; 32]);
+        let mut digest = Sha256::new();
+        for e in &bundle.events {
+            digest.update(hex::decode(&e.event_hash_hex).unwrap());
+        }
+        bundle.sha256_of_event_hashes = hex::encode(digest.finalize());
+
+        let v = verify_bundle(&bundle, Some(&pk));
+        assert_eq!(v.verdict, ProofVerdict::IntegrityFailed, "{}", v.summary);
+        assert!(!v.all_ok);
+        assert_eq!(v.event_hash_mismatches.len(), 1);
+    }
+
+    #[test]
+    fn rejects_duplicate_legacy_root_id() {
+        let signer = SigningKey::from_bytes(&[7u8; 32]);
+        let pk = signer.verifying_key().to_bytes();
+        let (events, start, end) = fixtures();
+        let mut bundle = build_signed_bundle(&events, start, end, &signer);
+        let dup = bundle.roots[0].clone();
+        bundle.roots.push(dup);
+
+        let v = verify_bundle(&bundle, Some(&pk));
+        assert_eq!(v.verdict, ProofVerdict::ChainBroken, "{}", v.summary);
+        assert!(v.verdict.alleges_tampering());
+        assert!(!v.all_ok);
+        assert!(v
+            .chain_findings
+            .iter()
+            .any(|f| matches!(f, ChainFinding::DuplicateRootId { .. })));
+    }
+
+    #[test]
+    fn rejects_inconsistent_envelope_version_n_events_and_sealed_flag() {
+        let signer = SigningKey::from_bytes(&[7u8; 32]);
+        let pk = signer.verifying_key().to_bytes();
+        let (events, start, end) = fixtures();
+
+        let mut bad_version = build_signed_bundle(&events, start, end, &signer);
+        bad_version.version = 99;
+        let vv = verify_bundle(&bad_version, Some(&pk));
+        assert_eq!(vv.verdict, ProofVerdict::IntegrityFailed, "{}", vv.summary);
+        assert!(!vv.all_ok);
+
+        let mut bad_count = build_signed_bundle(&events, start, end, &signer);
+        bad_count.n_events += 1;
+        let vc = verify_bundle(&bad_count, Some(&pk));
+        assert_eq!(vc.verdict, ProofVerdict::IntegrityFailed, "{}", vc.summary);
+        assert!(!vc.all_ok);
+
+        let mut bad_sealed = build_signed_bundle(&events, start, end, &signer);
+        bad_sealed.events[0].sealed = false;
+        let vs = verify_bundle(&bad_sealed, Some(&pk));
+        assert_eq!(vs.verdict, ProofVerdict::IntegrityFailed, "{}", vs.summary);
+        assert!(!vs.all_ok);
+
+        let mut sealed_without_root = build_signed_bundle(&events, start, end, &signer);
+        sealed_without_root.events[0].merkle_root_id = None;
+        let vs2 = verify_bundle(&sealed_without_root, Some(&pk));
+        assert_eq!(vs2.verdict, ProofVerdict::Incomplete, "{}", vs2.summary);
+        assert!(!vs2.all_ok);
     }
 }

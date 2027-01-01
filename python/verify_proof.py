@@ -26,6 +26,19 @@ EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _RFC3339_RE = re.compile(
     r"^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?([Zz]|[+-]\d{2}:\d{2})$"
 )
+_HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
+PROOF_BUNDLE_VERSION = 1
+
+
+def decode_strict_hex(value: object, expected_bytes: int | None = None) -> bytes | None:
+    """Decode hex without tolerating whitespace, prefixes, or wrong lengths."""
+    if not isinstance(value, str) or not value or not _HEX_RE.fullmatch(value):
+        return None
+    if len(value) % 2 != 0:
+        return None
+    if expected_bytes is not None and len(value) != expected_bytes * 2:
+        return None
+    return bytes.fromhex(value)
 
 
 def reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict:
@@ -179,11 +192,8 @@ def parse_root_link(root: dict) -> tuple[tuple[bytes, int] | None, str | None]:
     seq = root["seal_seq"]
     if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
         return None, f"seal_seq {seq!r} is not a positive sequence number"
-    try:
-        prev_bytes = bytes.fromhex(root["prev_root_hex"])
-    except (TypeError, ValueError):
-        return None, "prev_root_hex is not valid hex"
-    if len(prev_bytes) != 32:
+    prev_bytes = decode_strict_hex(root.get("prev_root_hex"), 32)
+    if prev_bytes is None:
         return None, "prev_root_hex is not 32 bytes of hex"
     return (prev_bytes, seq), None
 
@@ -260,26 +270,53 @@ def verify_bundle(
             "summary": f"unsupported hash domain version(s): {unsupported_versions}",
         }
 
-    # 2. Bundle digest over carried hashes (required; missing or wrong fails closed).
+    # 2. Bundle digest over carried hashes + event_hash_hex / envelope consistency checks.
     expected_digest = bundle.get("sha256_of_event_hashes")
-    if not isinstance(expected_digest, str) or not expected_digest:
+    expected_digest_bytes = decode_strict_hex(expected_digest, 32)
+    event_hash_mismatches = 0
+    if expected_digest_bytes is None or expected_digest != expected_digest.lower():
         digest_ok = False
     else:
         digest_ok = True
-        try:
-            raw_parts = []
-            for e in events:
-                b = bytes.fromhex(e["event_hash_hex"])
-                if len(b) != 32:
-                    digest_ok = False
-                    break
-                raw_parts.append(b)
-            if digest_ok:
-                digest_ok = hashlib.sha256(b"".join(raw_parts)).hexdigest() == expected_digest
-        except (KeyError, TypeError, ValueError):
-            digest_ok = False
+        raw_parts = []
+        for idx, e in enumerate(events):
+            raw_hex = e.get("event_hash_hex")
+            b = decode_strict_hex(raw_hex, 32)
+            if b is None:
+                digest_ok = False
+                event_hash_mismatches += 1
+                continue
+            if raw_hex != recomputed[idx].hex():
+                event_hash_mismatches += 1
+            raw_parts.append(b)
+        if digest_ok:
+            digest_ok = hashlib.sha256(b"".join(raw_parts)).hexdigest() == expected_digest
 
-    # 3. Validate bundle range (non-optional in ProofBundle contract, matching Rust).
+    # Also catch event_hash_hex mismatches even when expected_digest was invalid/missing.
+    if expected_digest_bytes is None or expected_digest != expected_digest.lower():
+        for idx, e in enumerate(events):
+            raw_hex = e.get("event_hash_hex")
+            if decode_strict_hex(raw_hex, 32) is None or raw_hex != recomputed[idx].hex():
+                event_hash_mismatches += 1
+
+    # 3. Validate bundle range & envelope/event consistency (matching Rust).
+    bundle_version = bundle.get("version")
+    n_events_field = bundle.get("n_events")
+    has_named_roots = bool(roots) and all(isinstance(r.get("id"), str) and r.get("id") for r in roots)
+    events_sealed_consistent = all(
+        not (e.get("merkle_root_id") is not None and e.get("sealed") is not True)
+        and not (e.get("sealed") is True and e.get("merkle_root_id") is None and has_named_roots)
+        for e in events
+    )
+    envelope_ok = (
+        isinstance(bundle_version, int)
+        and not isinstance(bundle_version, bool)
+        and bundle_version == PROOF_BUNDLE_VERSION
+        and isinstance(n_events_field, int)
+        and not isinstance(n_events_field, bool)
+        and n_events_field == len(events)
+        and events_sealed_consistent
+    )
     integrity_ok = True
     bundle_range = bundle.get("range")
     if not (isinstance(bundle_range, dict) and "from" in bundle_range and "to" in bundle_range):
@@ -344,15 +381,7 @@ def verify_bundle(
         derived = merkle_root(subset_leaves).hex()
         merkle_ok = derived == r.get("root_hex")
 
-        carried_root: bytes | None = None
-        root_hex = r.get("root_hex")
-        if isinstance(root_hex, str) and len(root_hex) == 64:
-            try:
-                decoded = bytes.fromhex(root_hex)
-                if len(decoded) == 32:
-                    carried_root = decoded
-            except ValueError:
-                pass
+        carried_root = decode_strict_hex(r.get("root_hex"), 32)
         if carried_root is None:
             integrity_ok = False
 
@@ -389,22 +418,19 @@ def verify_bundle(
         elif carried_root is None:
             sig_status = "UNSUPPORTED (root_hex is not 32 bytes of hex)"
         else:
-            try:
-                if "signature_hex" in r:
-                    sig_bytes = bytes.fromhex(r["signature_hex"])
-                elif isinstance(r.get("signature"), list):
-                    sig_bytes = bytes(r["signature"])
-                else:
-                    sig_bytes = bytes.fromhex(r["signature"])
-                if len(sig_bytes) != 64 or len(pk) != 32:
-                    sig_status = "UNSUPPORTED (Ed25519 requires 32-byte key and 64-byte signature)"
-                else:
+            sig_bytes = decode_strict_hex(r.get("signature_hex"), 64)
+            if sig_bytes is None:
+                sig_status = "UNSUPPORTED (signature_hex must be 64 bytes of hex)"
+            elif len(pk) != 32:
+                sig_status = "UNSUPPORTED (Ed25519 requires 32-byte key and 64-byte signature)"
+            else:
+                try:
                     # Always verify over the carried root_hex, independent of
                     # leaf re-derivation and unsigned event_count coverage.
                     payload = root_sign_payload(carried_root, start_us, end_us, link)
                     sig_status = verify_ed25519(pk, sig_bytes, payload)
-            except Exception as exc:
-                sig_status = f"INVALID ({exc})"
+                except Exception as exc:
+                    sig_status = f"INVALID ({exc})"
 
         if sig_status != "VALID":
             signatures_ok = False
@@ -420,6 +446,15 @@ def verify_bundle(
         })
 
     # 5. Event-to-root structural checks (mirroring Rust `chain_findings()`).
+    seen_root_ids: set[str] = set()
+    for r in roots:
+        rid = r.get("id")
+        if isinstance(rid, str) and rid:
+            if rid in seen_root_ids:
+                chain_findings.append({"kind": "duplicate_root_id", "root_id": rid})
+            else:
+                seen_root_ids.add(rid)
+
     for idx, e in enumerate(events):
         rid = e.get("merkle_root_id")
         if rid is not None:
@@ -521,7 +556,10 @@ def verify_bundle(
     non_tampering = {"unsealed_in_sealed_range", "unsealed_outside_sealed_range"}
     chain_tampered = any(f["kind"] not in non_tampering for f in chain_findings)
     leaves_total = sum(rr["leaves_used"] for rr in root_results)
-    has_unattested_leaves = bool(roots) and leaves_total < len(events)
+    attested_event_count = sum(
+        1 for e in events if isinstance(e.get("merkle_root_id"), str) and e.get("merkle_root_id") in root_ids
+    )
+    has_unattested_leaves = bool(roots) and attested_event_count < len(events)
 
     if not roots and not chain_tampered:
         code, verdict = 6, "unsealed"
@@ -537,6 +575,8 @@ def verify_bundle(
         code, verdict = 3, "signature_failed"
     elif not digest_ok:
         code, verdict = 9, "bundle_digest_mismatch"
+    elif not envelope_ok or event_hash_mismatches > 0:
+        code, verdict = 2, "integrity_failed"
     elif chain_findings:
         code, verdict = 10, "unattested_events"
     elif pk is None:
@@ -559,6 +599,7 @@ def verify_bundle(
     return code, {
         "verdict": verdict,
         "events_total": len(events),
+        "event_hash_mismatches": event_hash_mismatches,
         "leaves_attested": leaves_total,
         "roots_total": len(roots),
         "root_results": root_results,
@@ -586,11 +627,12 @@ def main() -> int:
     try:
         with open(args.bundle, encoding="utf-8") as fh:
             bundle = load_bundle_json(fh.read())
-        pk = (
-            bytes.fromhex(open(args.pubkey_file, encoding="utf-8").read().strip())
-            if args.pubkey_file
-            else None
-        )
+        pk = None
+        if args.pubkey_file:
+            pk_hex = open(args.pubkey_file, encoding="utf-8").read().strip()
+            pk = decode_strict_hex(pk_hex, 32)
+            if pk is None:
+                raise ValueError("pubkey file must contain 32 bytes of hex")
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

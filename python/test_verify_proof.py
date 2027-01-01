@@ -487,6 +487,66 @@ class VerifyProofParityTests(unittest.TestCase):
         self.assertEqual(report_s["verdict"], "signature_failed")
         self.assertFalse(report_s["signatures_ok"])
 
+    def test_0xplain_event_hash_duplicate_root_envelope_and_strict_hex_parity(self):
+        # 1. Bogus event_hash_hex with recomputed bundle digest fails as exit 2 (integrity_failed).
+        bad_ev, pk = load_golden()
+        bad_ev["events"][0]["event_hash_hex"] = "00" * 32
+        recompute_digest(bad_ev)
+        with mock.patch.object(vp, "verify_ed25519", return_value="VALID"):
+            code, report = vp.verify_bundle(bad_ev, pk)
+        self.assertEqual(code, 2, report)
+        self.assertEqual(report["verdict"], "integrity_failed")
+        self.assertEqual(report["event_hash_mismatches"], 1)
+
+        # 2. Duplicate legacy root.id fails as exit 8 (chain_broken / duplicate_root_id).
+        dup_root, pk_d = load_golden()
+        dup_root["roots"].append(dict(dup_root["roots"][0]))
+        with mock.patch.object(vp, "verify_ed25519", return_value="VALID"):
+            code_d, report_d = vp.verify_bundle(dup_root, pk_d)
+        self.assertEqual(code_d, 8, report_d)
+        self.assertEqual(report_d["verdict"], "chain_broken")
+        self.assertTrue(any(f["kind"] == "duplicate_root_id" for f in report_d["chain_findings"]))
+
+        # 3. Envelope version, n_events, and sealed flag mismatches fail closed (never exit 0).
+        for label, mutate, expected_code, expected_verdict in [
+            ("version", lambda b: b.__setitem__("version", 99), 2, "integrity_failed"),
+            ("n_events", lambda b: b.__setitem__("n_events", b["n_events"] + 1), 2, "integrity_failed"),
+            ("sealed_false", lambda b: b["events"][0].__setitem__("sealed", False), 2, "integrity_failed"),
+            ("sealed_no_root", lambda b: b["events"][0].__setitem__("merkle_root_id", None), 4, "incomplete"),
+        ]:
+            bundle, pk_m = load_golden()
+            mutate(bundle)
+            with mock.patch.object(vp, "verify_ed25519", return_value="VALID"):
+                c, r = vp.verify_bundle(bundle, pk_m)
+            self.assertEqual(c, expected_code, (label, r))
+            self.assertEqual(r["verdict"], expected_verdict, (label, r))
+
+        # 4. Strict hex rejects whitespace in event_hash_hex / signature_hex / prev_root_hex.
+        ws_ev, pk_w = load_golden()
+        ws_ev["events"][0]["event_hash_hex"] = " " + ws_ev["events"][0]["event_hash_hex"]
+        recompute_digest_raw = ws_ev["events"][0]["event_hash_hex"].strip()
+        self.assertIsNone(vp.decode_strict_hex(ws_ev["events"][0]["event_hash_hex"], 32))
+        self.assertIsNotNone(vp.decode_strict_hex(recompute_digest_raw, 32))
+        with mock.patch.object(vp, "verify_ed25519", return_value="VALID"):
+            c_ws_ev, r_ws_ev = vp.verify_bundle(ws_ev, pk_w)
+        self.assertEqual(c_ws_ev, 9, r_ws_ev)
+        self.assertFalse(r_ws_ev["bundle_digest_ok"])
+
+        ws_sig, pk_ws = load_golden()
+        sig = ws_sig["roots"][0]["signature_hex"]
+        ws_sig["roots"][0]["signature_hex"] = sig[:10] + " " + sig[10:]
+        c_ws_sig, r_ws_sig = vp.verify_bundle(ws_sig, pk_ws)
+        self.assertEqual(c_ws_sig, 3, r_ws_sig)
+        self.assertIn("UNSUPPORTED", r_ws_sig["root_results"][0]["signature"])
+
+        # 5. signature int-array fallback is rejected (must use signature_hex like Rust).
+        arr_sig, pk_a = load_golden()
+        sig_bytes = bytes.fromhex(arr_sig["roots"][0].pop("signature_hex"))
+        arr_sig["roots"][0]["signature"] = list(sig_bytes)
+        c_arr, r_arr = vp.verify_bundle(arr_sig, pk_a)
+        self.assertEqual(c_arr, 3, r_arr)
+        self.assertIn("UNSUPPORTED", r_arr["root_results"][0]["signature"])
+
 
 if __name__ == "__main__":
     unittest.main()
